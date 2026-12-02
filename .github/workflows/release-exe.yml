@@ -65,9 +65,12 @@ jobs:
           if [ -f requirements-workbench.txt ]; then pip install -r requirements-workbench.txt; fi
           pip install pyinstaller customtkinter PySide6 Pillow
 
-      - name: Build InvestmentAgent-win64.exe
+      - name: Stamp dynamic version & Build InvestmentAgent-win64.exe
         shell: bash
         run: |
+          VER="0.31.${GITHUB_RUN_NUMBER}"
+          sed -i "s/^APP_VERSION = .*/APP_VERSION = \"${VER}\"/" updater.py
+          sed -i "s/^#define MyAppVersion .*/#define MyAppVersion \"${VER}\"/" installer/investment-agent.iss || true
           python scripts/generate_icon.py
           python -m py_compile gui_app.py launcher.py updater.py llm_providers.py data_sources.py
           pyinstaller --noconfirm --clean --onedir --name InvestmentAgent \
@@ -94,11 +97,12 @@ jobs:
           iscc installer/investment-agent.iss
           ls dist/InvestmentAgent-Setup-win64.exe
           
-      - name: Release v0.31.0
+      - name: Release v0.31.${{ github.run_number }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.31.0
-          name: Investment Agent v0.31.0 (Slim Setup, Dual-Axis Crosshair Chart, Streaming AI & System Tray)
+          tag_name: v0.31.${{ github.run_number }}
+          name: Investment Agent v0.31.${{ github.run_number }} (全中文桌面安装版 · 自动同步上游 & 内置自动更新)
+          make_latest: true
           files: |
             dist/InvestmentAgent-Setup-win64.exe
         env:
