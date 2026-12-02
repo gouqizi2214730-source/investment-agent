@@ -940,28 +940,28 @@ class InvestmentAgentWindow(QMainWindow):
         for b in (btn_save, btn_test, btn_upd, btn_doc):
             hdr.addWidget(b)
         lay.addLayout(hdr)
-    prog_row = QHBoxLayout()
-    self.cmb_src_group = QComboBox()
-    self.cmb_src_group.addItem("全部数据源 (all)", "all")
-    _groups = getattr(data_sources, "COLLECTOR_GROUPS", {}) if data_sources else {}
-    [self.cmb_src_group.addItem(f"{(v.get('name', k) if isinstance(v, dict) else k)} ({k})", k) for k, v in (_groups.items() if isinstance(_groups, dict) else [(g, g) for g in _groups])]
-    btn_inc = QPushButton("⚡ 增量更新 (带进度)")
-    btn_inc.setObjectName("PrimaryBtn")
-    btn_inc.clicked.connect(self._run_macro_update_with_progress)
-    self.src_progress = QProgressBar()
-    self.src_progress.setRange(0, 100)
-    self.lbl_src_prog = QLabel("就绪")
-    [prog_row.addWidget(w) for w in (QLabel("采集分组:"), self.cmb_src_group, btn_inc, self.src_progress, self.lbl_src_prog)]
-    prog_row.setStretchFactor(self.src_progress, 1)
-    lay.addLayout(prog_row)
+        prog_row = QHBoxLayout()
+        self.cmb_src_group = QComboBox()
+        self.cmb_src_group.addItem("全部数据源 (all)", "all")
+        _groups = getattr(data_sources, "COLLECTOR_GROUPS", {}) if data_sources else {}
+        [self.cmb_src_group.addItem(f"{(v.get('name', k) if isinstance(v, dict) else k)} ({k})", k) for k, v in (_groups.items() if isinstance(_groups, dict) else [(g, g) for g in _groups])]
+        btn_inc = QPushButton("⚡ 增量更新 (带进度)")
+        btn_inc.setObjectName("PrimaryBtn")
+        btn_inc.clicked.connect(self._run_macro_update_with_progress)
+        self.src_progress = QProgressBar()
+        self.src_progress.setRange(0, 100)
+        self.lbl_src_prog = QLabel("就绪")
+        [prog_row.addWidget(w) for w in (QLabel("采集分组:"), self.cmb_src_group, btn_inc, self.src_progress, self.lbl_src_prog)]
+        prog_row.setStretchFactor(self.src_progress, 1)
+        lay.addLayout(prog_row)
 
-    tabs = QTabWidget()
-    form_scroll = QScrollArea()
-    form_scroll.setWidgetResizable(True)
-    form_box = QWidget()
-    form = QFormLayout(form_box)
-    self.src_inputs = {}
-    fields = [
+        tabs = QTabWidget()
+        form_scroll = QScrollArea()
+        form_scroll.setWidgetResizable(True)
+        form_box = QWidget()
+        form = QFormLayout(form_box)
+        self.src_inputs = {}
+        fields = [
             ("FRED_API_KEY", "FRED API Key"),
             ("TUSHARE_TOKEN", "Tushare Token"),
             ("AKSHARE_ENABLED", "AkShare (true/false)"),
@@ -973,23 +973,23 @@ class InvestmentAgentWindow(QMainWindow):
             ("HKMA_ENDPOINT", "HKMA 香港金管局接口地址"),
             ("CUSTOM_SOURCE_URL", "自定义数据源 URL"),
         ]
-      for key, label in fields:
-          le = QLineEdit()
-          if "KEY" in key or "TOKEN" in key:
-              le.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
-          self.src_inputs[key] = le
-          form.addRow(label, le)
-      form_scroll.setWidget(form_box)
-      tabs.addTab(form_scroll, "数据源配置表单")
+        for key, label in fields:
+            le = QLineEdit()
+            if "KEY" in key or "TOKEN" in key:
+                le.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
+            self.src_inputs[key] = le
+            form.addRow(label, le)
+        form_scroll.setWidget(form_box)
+        tabs.addTab(form_scroll, "数据源配置表单")
 
-      self.tbl_source_map = _make_table(["指标 ID", "指标名称", "经济体", "主数据源", "备用数据源", "状态"])
-      tabs.addTab(self.tbl_source_map, "110 项指标数据源映射表")
+        self.tbl_source_map = _make_table(["指标 ID", "指标名称", "经济体", "主数据源", "备用数据源", "状态"])
+        tabs.addTab(self.tbl_source_map, "110 项指标数据源映射表")
 
-      self.sources_log = QPlainTextEdit()
-      self.sources_log.setReadOnly(True)
-      tabs.addTab(self.sources_log, "连通性测试 / update / doctor 输出")
-      lay.addWidget(tabs, 1)
-      return w
+        self.sources_log = QPlainTextEdit()
+        self.sources_log.setReadOnly(True)
+        tabs.addTab(self.sources_log, "连通性测试 / update / doctor 输出")
+        lay.addWidget(tabs, 1)
+        return w
 
     def _load_sources_data(self):
         cfg = {}
@@ -1071,13 +1071,13 @@ class InvestmentAgentWindow(QMainWindow):
         lay.addWidget(card_llm)
         tray_row = QHBoxLayout()
         self.chk_min_to_tray = QCheckBox("关闭窗口时最小化到系统托盘")
-self.chk_min_to_tray.setChecked(True)
-self.chk_auto_update = QCheckBox("启用后台定时增量更新 (每 30 分钟)")
-self.chk_auto_update.toggled.connect(self._toggle_auto_update_timer)
-tray_row.addWidget(self.chk_min_to_tray)
-tray_row.addWidget(self.chk_auto_update)
-tray_row.addStretch()
-lay.addLayout(tray_row)
+        self.chk_min_to_tray.setChecked(True)
+        self.chk_auto_update = QCheckBox("启用后台定时增量更新 (每 30 分钟)")
+        self.chk_auto_update.toggled.connect(self._toggle_auto_update_timer)
+        tray_row.addWidget(self.chk_min_to_tray)
+        tray_row.addWidget(self.chk_auto_update)
+        tray_row.addStretch()
+        lay.addLayout(tray_row)
 
         card_api = QFrame()
         card_api.setObjectName("Card")
