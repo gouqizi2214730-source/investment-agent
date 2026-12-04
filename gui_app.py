@@ -1265,11 +1265,11 @@ class InvestmentAgentWindow(QMainWindow):
                 f"检测到新版本 {latest}（当前 v{APP_VERSION}）。\n\n{notes}\n\n是否立即在后台下载并自动安装？",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
-            if reply == QMessageBox.StandardButton.Yes and updater and hasattr(updater, "perform_update"):
+            if reply == QMessageBox.StandardButton.Yes and updater and hasattr(updater, "perform_upgrade"):
                 self.model_upd_log.appendPlainText(f"正在后台下载 {latest} 安装包并准备静默覆盖升级...")
                 self._run_bg(
                     "下载并安装更新",
-                    lambda: json.dumps(updater.perform_update(apply=True), ensure_ascii=False),
+                    lambda: json.dumps(updater.perform_upgrade(apply=True), ensure_ascii=False),
                     lambda uo, ue: self.model_upd_log.appendPlainText(f"[升级失败] {ue}" if ue else f"[升级状态] {uo}"),
                 )
         self._run_bg("检查更新", _job, _done)
