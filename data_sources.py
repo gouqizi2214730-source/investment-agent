@@ -234,10 +234,34 @@ def get_registry_source_mapping() -> list[dict[str, Any]]:
         return []
 
 
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+
+
+def _build_sub_cmd(script_rel: str, *args: str) -> list[str]:
+    if getattr(sys, "frozen", False):
+        if Path(script_rel).name == "ia_cli.py":
+            return [sys.executable, "--mode", "cli", *args]
+        return [sys.executable, "--mode", "script", script_rel, *args]
+    base = Path(getattr(sys, "_MEIPASS", env_config.PROJECT_ROOT))
+    cand = base / script_rel
+    if not cand.exists():
+        cand = Path(env_config.PROJECT_ROOT) / script_rel
+    return [sys.executable, str(cand), *args]
+
+
 def run_ia_cli_command(args: list[str], timeout: int = 120) -> dict[str, Any]:
-    cmd = [sys.executable, str(Path(env_config.PROJECT_ROOT) / "ia_cli.py"), *args]
+    cmd = _build_sub_cmd("ia_cli.py", *args)
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=str(env_config.PROJECT_ROOT))
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            cwd=str(env_config.PROJECT_ROOT),
+            creationflags=_NO_WINDOW,
+        )
         return {"ok": proc.returncode == 0, "returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
     except Exception as exc:
         return {"ok": False, "returncode": -1, "stdout": "", "stderr": str(exc)}
@@ -275,7 +299,9 @@ COLLECTOR_GROUPS: dict[str, dict[str, Any]] = {
 
 def run_macro_update_with_progress(group: str = "all", progress_cb: Any = None) -> dict[str, Any]:
     cfg = COLLECTOR_GROUPS.get(group, COLLECTOR_GROUPS["all"])
-    scripts_dir = Path(env_config.PROJECT_ROOT) / "scripts"
+    scripts_dir = Path(getattr(sys, "_MEIPASS", env_config.PROJECT_ROOT)) / "scripts"
+    if not scripts_dir.exists():
+        scripts_dir = Path(env_config.PROJECT_ROOT) / "scripts"
     candidates = [scripts_dir / name for name in cfg["scripts"] if (scripts_dir / name).exists()]
     if group == "all" and not candidates and scripts_dir.exists():
         candidates = sorted(p for p in scripts_dir.glob("*collector*.py"))
@@ -300,11 +326,14 @@ def run_macro_update_with_progress(group: str = "all", progress_cb: Any = None) 
             progress_cb(pct_start, f"[{idx}/{total}] 正在运行 {script_path.name} ...")
         try:
             proc = subprocess.run(
-                [sys.executable, str(script_path)],
+                _build_sub_cmd(f"scripts/{script_path.name}"),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=180,
                 cwd=str(env_config.PROJECT_ROOT),
+                creationflags=_NO_WINDOW,
             )
             if proc.returncode != 0:
                 all_ok = False
