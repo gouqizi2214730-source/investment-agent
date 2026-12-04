@@ -1117,11 +1117,24 @@ class InvestmentAgentWindow(QMainWindow):
         card_llm.setObjectName("Card")
         fl = QFormLayout(card_llm)
         self.cmb_provider = QComboBox()
-        self.cmb_provider.addItems(["Ollama (本地)", "LM Studio (本地)", "vLLM (本地)", "OpenAI", "Anthropic Claude", "Google Gemini", "DeepSeek", "Qwen / 通义千问", "自定义 OpenAI 兼容"])
-        self.ed_base_url = QLineEdit("http" + "://127.0.0.1:11434/v1")
+        self._provider_items = [
+            ("Ollama (本地)", "ollama", "http://127.0.0.1:11434/v1", "qwen2.5:14b"),
+            ("LM Studio (本地)", "lmstudio", "http://127.0.0.1:1234/v1", "local-model"),
+            ("vLLM (本地)", "vllm", "http://127.0.0.1:8000/v1", "default"),
+            ("OpenAI", "openai", "https://api.openai.com/v1", "gpt-4o-mini"),
+            ("Anthropic Claude", "anthropic", "https://api.anthropic.com", "claude-3-5-sonnet-latest"),
+            ("Google Gemini", "gemini", "https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-2.5-flash"),
+            ("DeepSeek", "deepseek", "https://api.deepseek.com/v1", "deepseek-chat"),
+            ("Qwen / 通义千问", "dashscope", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus"),
+            ("自定义 OpenAI 兼容", "custom", "http://127.0.0.1:8765/v1", "local-model"),
+        ]
+        for label, key, _, _ in self._provider_items:
+            self.cmb_provider.addItem(label, key)
+        self.ed_base_url = QLineEdit("http://127.0.0.1:11434/v1")
         self.ed_model_name = QLineEdit("qwen2.5:14b")
         self.ed_api_key = QLineEdit()
         self.ed_api_key.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
+        self._load_saved_llm_ui()
         fl.addRow("模型厂商 / 本地引擎", self.cmb_provider)
         fl.addRow("API Base URL", self.ed_base_url)
         fl.addRow("模型名称", self.ed_model_name)
@@ -1175,13 +1188,54 @@ class InvestmentAgentWindow(QMainWindow):
         lay.addWidget(self.model_upd_log, 1)
         return w
 
+    def _load_saved_llm_ui(self):
+        if not (llm_providers and hasattr(llm_providers, "load_llm_config")):
+            return
+        try:
+            saved = llm_providers.load_llm_config() or {}
+        except Exception:
+            saved = {}
+        if not saved:
+            return
+        prov = str(saved.get("provider") or "").strip().lower()
+        if hasattr(llm_providers, "normalize_provider_key"):
+            prov = llm_providers.normalize_provider_key(prov)
+        for idx in range(self.cmb_provider.count()):
+            if self.cmb_provider.itemData(idx) == prov or self.cmb_provider.itemText(idx).lower() == prov:
+                self.cmb_provider.setCurrentIndex(idx)
+                break
+        if saved.get("base_url"):
+            u = str(saved["base_url"]).strip()
+            if u.endswith("/V1"):
+                u = u[:-3] + "/v1"
+            self.ed_base_url.setText(u)
+        if saved.get("model"):
+            self.ed_model_name.setText(str(saved["model"]).strip())
+        if saved.get("api_key"):
+            self.ed_api_key.setText(str(saved["api_key"]).strip())
+
     def _collect_llm_cfg(self) -> dict:
-        return {
-            "provider": self.cmb_provider.currentText(),
-            "base_url": self.ed_base_url.text().strip(),
+        raw_url = self.ed_base_url.text().strip().rstrip("/")
+        if raw_url.endswith("/V1"):
+            raw_url = raw_url[:-3] + "/v1"
+            self.ed_base_url.setText(raw_url)
+        prov_key = self.cmb_provider.currentData() or self.cmb_provider.currentText()
+        raw_ = {
+            "provider": str(prov_key),
+            "base_url": raw_url,
             "model": self.ed_model_name.text().strip(),
             "api_key": self.ed_api_key.text().strip(),
         }
+        if llm_providers and hasattr(llm_providers, "resolve_llm_config"):
+            return llm_providers.resolve_llm_config(
+                provider=raw_["provider"],
+                base_url=raw_["base_url"],
+                model=raw_["model"],
+                api_key=raw_["api_key"],
+            )
+        raw_["complete"] = bool(raw_["base_url"] and raw_["model"])
+        raw_["missing"] = []
+        return raw_
 
     def _save_llm_config(self):
         cfg = self._collect_llm_cfg()
