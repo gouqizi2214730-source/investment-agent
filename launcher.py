@@ -108,7 +108,7 @@ def _run_self_test() -> int:
         import workbench_data  # noqa: F401
 
         assert hasattr(llm_providers, "start_local_api_server")
-        assert hasattr(updater, "check_for_updates") and hasattr(updater, "perform_update")
+        assert hasattr(updater, "check_for_updates") and hasattr(updater, "perform_upgrade")
         exe_dir = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
         ico_candidates = [
             exe_dir / "app_icon_v031.ico",
