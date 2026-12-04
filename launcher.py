@@ -37,7 +37,7 @@ def _enable_windows_hidpi() -> None:
             pass
     try:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-            "InvestmentAgent.MacroWorkbench.0.31"
+            "InvestmentAgent.MacroWorkbench.Desktop"
         )
     except Exception:
         pass
@@ -73,18 +73,26 @@ BASE_DIR = _setup_paths()
 
 def _start_api(port: int) -> None:
     try:
-        import local_api
-        local_api.run_server(port=port)
+        import llm_providers
+        server = llm_providers.start_local_api_server(host="127.0.0.1", port=port)
+        server.serve_forever()
     except Exception as exc:
-        print(f"[local_api] stopped: {exc}", file=sys.stderr)
+        print(f"[local_api] stopped on port {port}: {exc}", file=sys.stderr)
 
 
-def _check_updates() -> None:
-    try:
-        import updater
-        updater.check_for_updates(timeout=3.0)
-    except Exception:
-        pass
+def _run_script(script_rel: str, script_args: list[str]) -> int:
+    candidates = [
+        BASE_DIR / script_rel,
+        BASE_DIR / "scripts" / Path(script_rel).name,
+        Path.cwd() / script_rel,
+    ]
+    target = next((p for p in candidates if p.is_file()), None)
+    if target is None:
+        print(f"Script not found: {script_rel}", file=sys.stderr)
+        return 2
+    sys.argv = [str(target)] + script_args
+    runpy.run_path(str(target), run_name="__main__")
+    return 0
 
 
 def _run_self_test() -> int:
@@ -95,20 +103,25 @@ def _run_self_test() -> int:
         import data_sources
         import env_config  # noqa: F401
         import gui_app  # noqa: F401
-        import llm_providers  # noqa: F401
+        import llm_providers
         import updater
         import workbench_data  # noqa: F401
 
+        assert hasattr(llm_providers, "start_local_api_server")
+        assert hasattr(updater, "check_for_updates") and hasattr(updater, "perform_update")
         exe_dir = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
-        ico_candidates = [exe_dir / "app_icon_v031.ico", exe_dir / "icon.ico", exe_dir / "assets" / "icon.ico", exe_dir / "_internal" / "assets" / "icon.ico"]
+        ico_candidates = [
+            exe_dir / "app_icon_v031.ico",
+            exe_dir / "icon.ico",
+            exe_dir / "assets" / "icon.ico",
+            exe_dir / "_internal" / "assets" / "icon.ico",
+        ]
         ico_path = next((p for p in ico_candidates if p.is_file()), None)
         assert ico_path is not None, f"Missing icon.ico in {[str(p) for p in ico_candidates]}"
         _app = PySide6.QtWidgets.QApplication.instance() or PySide6.QtWidgets.QApplication([])
         assert not PySide6.QtGui.QIcon(str(ico_path)).isNull(), f"QIcon is null for {ico_path}"
         sources = data_sources.list_data_sources()
-        print(
-            f"SELF_TEST_OK version={updater.APP_VERSION} sources={len(sources)}"
-        )
+        print(f"SELF_TEST_OK version={updater.APP_VERSION} sources={len(sources)}")
         return 0
     except Exception:
         tb = traceback.format_exc()
@@ -126,7 +139,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Investment Agent Desktop Launcher")
     parser.add_argument(
         "--mode",
-        choices=["gui", "api", "self-test", "cli"],
+        choices=["gui", "api", "self-test", "cli", "script"],
         default="gui",
     )
     parser.add_argument("--port", type=int, default=8787)
@@ -141,12 +154,17 @@ def main() -> int:
         runpy.run_path(str(BASE_DIR / "ia_cli.py"), run_name="__main__")
         return 0
 
+    if args.mode == "script":
+        if not unknown:
+            print("Missing script path for --mode script", file=sys.stderr)
+            return 2
+        return _run_script(unknown[0], unknown[1:])
+
     if args.mode == "api":
         _start_api(args.port)
         return 0
 
     threading.Thread(target=_start_api, args=(args.port,), daemon=True).start()
-    threading.Thread(target=_check_updates, daemon=True).start()
 
     import gui_app
     gui_app.main()
