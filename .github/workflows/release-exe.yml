@@ -76,7 +76,6 @@ jobs:
           pyinstaller --noconfirm --clean --onedir --name InvestmentAgent \
               --add-data "*.py;." \
             --noconsole --icon=assets/icon.ico --add-data "assets;assets" \
-            --collect-all streamlit \
             --hidden-import llm_providers \
             --hidden-import updater \
             --paths . --paths scripts --collect-all customtkinter \
