@@ -150,6 +150,52 @@ PROVIDER_PRESETS: dict[str, ProviderPreset] = {
 }
 
 
+PROVIDER_ALIASES: dict[str, str] = {
+    "ollama (本地)": "ollama",
+    "ollama (local)": "ollama",
+    "lm studio (本地)": "lmstudio",
+    "lm studio (local)": "lmstudio",
+    "lm studio": "lmstudio",
+    "vllm (本地)": "vllm",
+    "vllm (local)": "vllm",
+    "local openai-compatible": "local_openai",
+    "自定义 openai 兼容": "custom",
+    "custom (openai-compatible)": "custom",
+    "anthropic claude": "anthropic",
+    "google gemini": "gemini",
+    "qwen / 通义千问": "dashscope",
+    "tongyi qianwen (dashscope)": "dashscope",
+    "zhipu glm": "zhipu",
+    "智谱 glm": "zhipu",
+    "moonshot kimi": "moonshot",
+    "siliconflow": "siliconflow",
+    "硅基流动": "siliconflow",
+}
+
+
+def normalize_provider_key(raw: str | None) -> str:
+    s = str(raw or "").strip().lower()
+    if not s:
+        return ""
+    if s in PROVIDER_PRESETS:
+        return s
+    if s in PROVIDER_ALIASES:
+        return PROVIDER_ALIASES[s]
+    for k, p in PROVIDER_PRESETS.items():
+        if k in s or p.name.lower() in s:
+            return k
+    return "custom"
+
+
+def normalize_base_url(url: str | None) -> str:
+    u = str(url or "").strip().rstrip("/")
+    if u.endswith("/V1"):
+        u = u[:-3] + "/v1"
+    elif "/V1/" in u:
+        u = u.replace("/V1/", "/v1/")
+    return u
+
+
 def get_config_path() -> Path:
     custom = os.environ.get("INVESTMENT_AGENT_LLM_CONFIG", "").strip()
     return Path(custom) if custom else DEFAULT_CONFIG_PATH
@@ -169,12 +215,13 @@ def load_llm_config() -> dict[str, Any]:
 def save_llm_config(config: dict[str, Any]) -> Path:
     path = get_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
+    prov = normalize_provider_key(config.get("provider")) or "custom"
     payload = {
-        "provider": str(config.get("provider") or "custom").strip().lower(),
-        "base_url": str(config.get("base_url") or "").strip(),
+        "provider": prov,
+        "base_url": normalize_base_url(config.get("base_url")),
         "api_key": str(config.get("api_key") or "").strip(),
         "model": str(config.get("model") or "").strip(),
-        "api_style": str(config.get("api_style") or "").strip() or "openai",
+        "api_style": str(config.get("api_style") or "").strip() or PROVIDER_PRESETS.get(prov, PROVIDER_PRESETS["custom"]).api_style,
     }
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
@@ -194,21 +241,22 @@ def resolve_llm_config(
     model: str | None = None,
 ) -> dict[str, Any]:
     saved = load_llm_config()
-    chosen_provider = (
+    raw_provider = (
         provider
         or os.environ.get("MODEL_PROVIDER")
         or saved.get("provider")
         or "custom"
-    ).strip().lower()
+    )
+    chosen_provider = normalize_provider_key(raw_provider) or "custom"
     preset = PROVIDER_PRESETS.get(chosen_provider, PROVIDER_PRESETS["custom"])
 
-    resolved_base_url = (
+    resolved_base_url = normalize_base_url(
         base_url
         or os.environ.get("MODEL_BASE_URL")
         or (os.environ.get(preset.env_base_url) if preset.env_base_url else "")
         or saved.get("base_url")
         or preset.base_url
-    ).strip()
+    )
 
     resolved_model = (
         model
@@ -254,6 +302,21 @@ def resolve_llm_config(
     }
 
 
+def _ensure_resolved(config: dict[str, Any] | None = None) -> dict[str, Any]:
+    if not config:
+        return resolve_llm_config()
+    if "complete" in config and "is_local" in config and "api_style" in config:
+        cfg = dict(config)
+        cfg["base_url"] = normalize_base_url(cfg.get("base_url"))
+        return cfg
+    return resolve_llm_config(
+        provider=config.get("provider"),
+        base_url=config.get("base_url"),
+        api_key=config.get("api_key"),
+        model=config.get("model"),
+    )
+
+
 def list_provider_presets() -> list[dict[str, Any]]:
     return [
         {
@@ -276,7 +339,7 @@ def chat_completion(
     max_tokens: int = 1024,
     timeout: int = 60,
 ) -> dict[str, Any]:
-    cfg = config or resolve_llm_config()
+    cfg = _ensure_resolved(config)
     if not cfg.get("complete"):
         raise ValueError(f"Incomplete LLM config, missing: {', '.join(cfg.get('missing', []))}")
 
@@ -345,7 +408,7 @@ def chat_completion(
 
 
 def list_remote_models(config: dict[str, Any] | None = None, timeout: int = 15) -> list[str]:
-    cfg = config or resolve_llm_config()
+    cfg = _ensure_resolved(config)
     base_url = (cfg.get("base_url") or "").rstrip("/")
     if not base_url:
         return []
@@ -360,7 +423,7 @@ def list_remote_models(config: dict[str, Any] | None = None, timeout: int = 15) 
 
 
 def test_connection(config: dict[str, Any] | None = None) -> dict[str, Any]:
-    cfg = config or resolve_llm_config()
+    cfg = _ensure_resolved(config)
     if not cfg.get("complete"):
         return {
             "ok": False,
@@ -507,7 +570,7 @@ def stream_chat_completion(
     max_tokens: int = 1024,
     timeout: int = 90,
 ) -> str:
-    cfg = config or resolve_llm_config()
+    cfg = _ensure_resolved(config)
     if not cfg.get("complete"):
         raise ValueError(f"Incomplete LLM config, missing: {', '.join(cfg.get('missing', []))}")
     messages: list[dict[str, str]] = []
