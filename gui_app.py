@@ -44,6 +44,9 @@ for _mod_name in ("workbench_data", "env_config", "llm_providers", "updater", "d
     except Exception:
         globals()[_mod_name] = None
 
+if updater and getattr(updater, "APP_VERSION", None):
+    APP_VERSION = str(updater.APP_VERSION)
+
 
 def _asset_path(name: str) -> Path:
     for base in (ROOT / "assets", WORK_DIR / "assets", Path(__file__).resolve().parent / "assets"):
@@ -98,10 +101,21 @@ def _resolve_icon_path() -> str:
     
 
 
+def _py_cmd(script_rel: str, *args: str) -> list[str]:
+    if getattr(sys, "frozen", False):
+        if Path(script_rel).name == "ia_cli.py":
+            return [sys.executable, "--mode", "cli", *args]
+        return [sys.executable, "--mode", "script", script_rel, *args]
+    cand = ROOT / script_rel
+    if not cand.exists():
+        cand = WORK_DIR / script_rel
+    return [sys.executable, str(cand), *args]
+
+
 def _run_subprocess(cmd, cwd=None, timeout=180):
     return subprocess.run(
         cmd,
-        cwd=str(cwd or WORK_DIR),
+        cwd=str(cwd or ROOT),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -267,6 +281,7 @@ class WorkerSignals(QObject):
     error = Signal(str, str)
     chunk_signal = Signal(str)
     progress_signal = Signal(int, str)
+    update_signal = Signal(dict)
 
 class TrendChartWidget(QWidget):
     """QPainter 抗锯齿矢量折线走势图控件"""
@@ -436,7 +451,9 @@ class InvestmentAgentWindow(QMainWindow):
         self.signals.error.connect(self._on_bg_error)
         self.signals.chunk_signal.connect(self._on_ai_chunk)
         self.signals.progress_signal.connect(self._on_source_progress)
+        self.signals.update_signal.connect(self._on_startup_update_checked)
         self._bg_callbacks = {}
+        self._loaded_tabs = set()
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -502,16 +519,30 @@ class InvestmentAgentWindow(QMainWindow):
         self.stack.addWidget(self._build_sources_page())
         self.stack.addWidget(self._build_model_update_page())
 
-        self.nav_list.currentRowChanged.connect(self.stack.setCurrentIndex)
-        QTimer.singleShot(150, self._initial_load)
+        self.nav_list.currentRowChanged.connect(self._on_tab_changed)
+        QTimer.singleShot(120, self._initial_load)
+        QTimer.singleShot(5000, self._check_updates_silently)
         self._init_tray_and_scheduler()
 
+    def _on_tab_changed(self, idx: int):
+        self.stack.setCurrentIndex(idx)
+        if idx not in self._loaded_tabs:
+            self._loaded_tabs.add(idx)
+            loaders = {
+                0: self._load_macro_data,
+                2: self._load_transmission_data,
+                3: self._load_views_data,
+                4: self._load_qb_data,
+                5: self._load_sources_data,
+                6: self._refresh_local_api_status,
+            }
+            fn = loaders.get(idx)
+            if fn:
+                QTimer.singleShot(20, fn)
+
     def _initial_load(self):
+        self._loaded_tabs.add(0)
         self._load_macro_data()
-        self._load_transmission_data()
-        self._load_views_data()
-        self._load_qb_data()
-        self._load_sources_data()
         self._refresh_local_api_status()
 
     def _run_bg(self, key: str, fn, callback):
@@ -571,7 +602,21 @@ class InvestmentAgentWindow(QMainWindow):
         self.tbl_matrix = _make_table(["经济体", "增长", "通胀", "就业", "利率/货币", "信用/流动性", "市场/估值", "覆盖率"])
         self.tbl_indicators = _make_table(["经济体", "指标 ID", "名称", "最新值", "单位", "日期", "状态"])
         tabs.addTab(self.tbl_matrix, "经济体×维度覆盖矩阵")
-        tabs.addTab(self.tbl_indicators, "美/中/欧/日/全球/港主要宏观指标")
+
+        ind_w = QWidget()
+        ind_lay = QVBoxLayout(ind_w)
+        ind_lay.setContentsMargins(0, 6, 0, 0)
+        ind_filter_bar = QHBoxLayout()
+        self.ed_ind_filter = QLineEdit()
+        self.ed_ind_filter.setPlaceholderText("🔍 按经济体 / 指标 ID / 名称 / 状态实时过滤...")
+        self.ed_ind_filter.textChanged.connect(self._filter_indicators_table)
+        self.chk_ind_bad_only = QCheckBox("仅看异常 / 缺失项")
+        self.chk_ind_bad_only.toggled.connect(self._filter_indicators_table)
+        ind_filter_bar.addWidget(self.ed_ind_filter, 1)
+        ind_filter_bar.addWidget(self.chk_ind_bad_only)
+        ind_lay.addLayout(ind_filter_bar)
+        ind_lay.addWidget(self.tbl_indicators, 1)
+        tabs.addTab(ind_w, "美/中/欧/日/全球/港主要宏观指标")
 
         mkt_w = QWidget()
         mkt_lay = QVBoxLayout(mkt_w)
@@ -629,6 +674,7 @@ class InvestmentAgentWindow(QMainWindow):
             for c, val in enumerate(vals[:8]):
                 self.tbl_matrix.setItem(r, c, QTableWidgetItem(str(val)))
 
+        self.tbl_indicators.setUpdatesEnabled(False)
         self.tbl_indicators.setRowCount(len(indicators))
         for r, item in enumerate(indicators):
             st = str(item.get("status") or ("missing" if item.get("value") is None else "ok"))
@@ -640,6 +686,8 @@ class InvestmentAgentWindow(QMainWindow):
                     cell.setForeground(QColor("#FCA5A5"))
                     cell.setBackground(QColor("#450A0A"))
                 self.tbl_indicators.setItem(r, c, cell)
+        self.tbl_indicators.setUpdatesEnabled(True)
+        self._filter_indicators_table()
 
         mkt_rows = snap.get("market_windows") or [
             {"name": "S&P 500", "latest": "5950.2", "1m": "+1.8%", "3m": "+4.2%", "1y": "+21.5%", "5y": "+88.0%", "series": [5400, 5520, 5610, 5780, 5840, 5950.2]},
@@ -680,6 +728,23 @@ class InvestmentAgentWindow(QMainWindow):
         labels = item.get("dates") or [f"T-{len(series)-1-i}" for i in range(len(series))]
         self.trend_chart.set_secondary_series(labels, series, str(item.get("name", "")), str(item.get("unit", "")))      
 
+    def _filter_indicators_table(self):
+        if not hasattr(self, "tbl_indicators"):
+            return
+        kw = (self.ed_ind_filter.text() if hasattr(self, "ed_ind_filter") else "").strip().lower()
+        bad_only = self.chk_ind_bad_only.isChecked() if hasattr(self, "chk_ind_bad_only") else False
+        for r in range(self.tbl_indicators.rowCount()):
+            row_texts = [
+                (self.tbl_indicators.item(r, c).text().lower() if self.tbl_indicators.item(r, c) else "")
+                for c in range(self.tbl_indicators.columnCount())
+            ]
+            status_txt = row_texts[6] if len(row_texts) > 6 else ""
+            val_txt = row_texts[3] if len(row_texts) > 3 else ""
+            is_bad = status_txt in ("missing", "degraded", "error") or val_txt in ("missing", "none", "")
+            match_kw = not kw or any(kw in t for t in row_texts)
+            match_bad = not bad_only or is_bad
+            self.tbl_indicators.setRowHidden(r, not (match_kw and match_bad))
+
     # 2. 边际变化・对比・类比
     def _build_analysis_page(self) -> QWidget:
         w = QWidget()
@@ -692,11 +757,11 @@ class InvestmentAgentWindow(QMainWindow):
 
         btn_bar = QHBoxLayout()
         cmds = [
-            ("边际变化 (changes)", [sys.executable, "ia_cli.py", "changes"]),
-            ("历史分位数 (history)", [sys.executable, "ia_cli.py", "history"]),
-            ("跨国横向对比 (compare)", [sys.executable, "ia_cli.py", "compare"]),
-            ("历史相似周期类比 (analog)", [sys.executable, "ia_cli.py", "analog"]),
-            ("运行 15 步周报管线 (run_weekly)", [sys.executable, "run_weekly.py"]),
+            ("边际变化 (changes)", _py_cmd("ia_cli.py", "changes")),
+            ("历史分位数 (history)", _py_cmd("ia_cli.py", "history")),
+            ("跨国横向对比 (compare)", _py_cmd("ia_cli.py", "compare")),
+            ("历史相似周期类比 (analog)", _py_cmd("ia_cli.py", "analog")),
+            ("运行 15 步周报管线 (run_weekly)", _py_cmd("run_weekly.py")),
         ]
         for label, cmd in cmds:
             b = QPushButton(label)
@@ -707,9 +772,12 @@ class InvestmentAgentWindow(QMainWindow):
         btn_ai = QPushButton("🤖 AI 流式深度解读")
         btn_ai.clicked.connect(self._run_ai_stream)
         btn_bar.addWidget(btn_ai)
-        btn_exp = QPushButton("📄 导出当前报告 (Markdown / HTML)")
+        btn_exp = QPushButton("📄 导出报告")
         btn_exp.clicked.connect(self._export_analysis_report)
         btn_bar.addWidget(btn_exp)
+        btn_copy = QPushButton("📋 复制文本")
+        btn_copy.clicked.connect(lambda: (QApplication.clipboard().setText(self.analysis_out.toPlainText()), self.status_badge.setText("● 已复制报告")) if hasattr(self, "analysis_out") else None)
+        btn_bar.addWidget(btn_copy)
         btn_bar.addStretch()
         lay.addLayout(btn_bar)
 
@@ -841,7 +909,7 @@ class InvestmentAgentWindow(QMainWindow):
 
     def _run_view_verifier(self):
         def _job():
-            p = _run_subprocess([sys.executable, "scripts/view_verifier.py"], timeout=180)
+            p = _run_subprocess(_py_cmd("scripts/view_verifier.py"), timeout=180)
             return p.stdout or p.stderr
         def _done(out, err):
             if err:
@@ -932,9 +1000,9 @@ class InvestmentAgentWindow(QMainWindow):
         btn_test.clicked.connect(self._test_all_sources)
         btn_upd = QPushButton("一键 update 更新数据")
         btn_upd.setObjectName("SuccessBtn")
-        btn_upd.clicked.connect(lambda: self._run_source_cmd("update", [sys.executable, "ia_cli.py", "update"]))
+        btn_upd.clicked.connect(lambda: self._run_source_cmd("update", _py_cmd("ia_cli.py", "update")))
         btn_doc = QPushButton("一键 doctor 诊断")
-        btn_doc.clicked.connect(lambda: self._run_source_cmd("doctor", [sys.executable, "ia_cli.py", "doctor"]))
+        btn_doc.clicked.connect(lambda: self._run_source_cmd("doctor", _py_cmd("ia_cli.py", "doctor")))
         hdr.addWidget(t)
         hdr.addStretch()
         for b in (btn_save, btn_test, btn_upd, btn_doc):
@@ -1029,7 +1097,7 @@ class InvestmentAgentWindow(QMainWindow):
         self.sources_log.appendPlainText(f"[{datetime.now().strftime('%H:%M:%S')}] 数据源配置已保存。")
 
     def _test_all_sources(self):
-        self._run_source_cmd("test_sources", [sys.executable, "ia_cli.py", "doctor", "--check-sources"])
+        self._run_source_cmd("test_sources", _py_cmd("ia_cli.py", "doctor", "--check-sources"))
 
     def _run_source_cmd(self, name: str, cmd: list):
         self.sources_log.setPlainText(f"正在静默运行 {name} ...")
@@ -1107,24 +1175,34 @@ class InvestmentAgentWindow(QMainWindow):
         lay.addWidget(self.model_upd_log, 1)
         return w
 
-    def _save_llm_config(self):
-        cfg = {
+    def _collect_llm_cfg(self) -> dict:
+        return {
             "provider": self.cmb_provider.currentText(),
             "base_url": self.ed_base_url.text().strip(),
             "model": self.ed_model_name.text().strip(),
             "api_key": self.ed_api_key.text().strip(),
         }
-        if llm_providers and hasattr(llm_providers, "save_config"):
+
+    def _save_llm_config(self):
+        cfg = self._collect_llm_cfg()
+        if llm_providers and hasattr(llm_providers, "save_llm_config"):
             try:
-                llm_providers.save_config(cfg)
-            except Exception:
-                pass
+                llm_providers.save_llm_config(cfg)
+            except Exception as exc:
+                self.model_upd_log.appendPlainText(f"保存配置失败: {exc}")
+                return
         self.model_upd_log.appendPlainText(f"模型配置已保存: {cfg['provider']} / {cfg['model']}")
 
     def _test_llm_conn(self):
+        cfg = self._collect_llm_cfg()
         def _job():
             if llm_providers and hasattr(llm_providers, "test_connection"):
-                return str(llm_providers.test_connection(self.ed_base_url.text().strip(), self.ed_model_name.text().strip(), self.ed_api_key.text().strip()))
+                res = llm_providers.test_connection(cfg)
+                if isinstance(res, dict):
+                    ok = res.get("ok", False)
+                    detail = res.get("reply") or res.get("error") or res.get("message") or json.dumps(res, ensure_ascii=False)
+                    return f"{'✅ 连接成功' if ok else '❌ 连接失败'}: {detail}"
+                return str(res)
             return "已就绪（请确认本地或远端端点可达）"
         self._run_bg("test_llm", _job, lambda out, err: self.model_upd_log.appendPlainText(err if err else f"模型连接测试: {out}"))
 
@@ -1139,13 +1217,62 @@ class InvestmentAgentWindow(QMainWindow):
         self.lbl_local_api.setText(f"本地 API (127.0.0.1:8787): {'● 运行中' if ok else '○ 未启动'}")
         self.lbl_local_api.setStyleSheet(f"color: {'#10B981' if ok else '#94A3B8'}; font-weight: bold; background: transparent;")
 
+    def _check_updates_silently(self):
+        if not (updater and hasattr(updater, "check_for_updates")):
+            return
+        def _worker():
+            try:
+                info = updater.check_for_updates(timeout=8)
+                if info and info.get("update_available"):
+                    self.signals.update_signal.emit(info)
+            except Exception:
+                pass
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_startup_update_checked(self, info: dict):
+        latest = info.get("latest_version") or info.get("tag_name") or ""
+        if latest:
+            self.status_badge.setText(f"● 发现新版本 {latest}")
+            self.status_badge.setStyleSheet("color: #F59E0B; font-size: 12px; padding: 6px; background: transparent;")
+            if hasattr(self, "tray_icon") and self.tray_icon:
+                self.tray_icon.showMessage("Investment Agent 发现新版本", f"最新版本 {latest} 已发布，可在「模型 API 与版本更新」中一键升级。", QSystemTrayIcon.MessageIcon.Information, 4000)
+
     def _check_and_upgrade(self):
         def _job():
-            if updater and hasattr(updater, "check_and_update"):
-                return str(updater.check_and_update())
-            p = _run_subprocess([sys.executable, "updater.py", "--check"], timeout=60)
+            if updater and hasattr(updater, "check_for_updates"):
+                return json.dumps(updater.check_for_updates(timeout=12), ensure_ascii=False)
+            p = _run_subprocess(_py_cmd("updater.py", "--check"), timeout=60)
             return p.stdout or p.stderr or f"当前版本已是 v{APP_VERSION}"
-        self._run_bg("update_check", _job, lambda out, err: self.model_upd_log.appendPlainText(err if err else out))
+        def _done(out, err):
+            if err:
+                self.model_upd_log.appendPlainText(f"[检查更新失败] {err}")
+                return
+            try:
+                info = json.loads(out)
+            except Exception:
+                self.model_upd_log.appendPlainText(out)
+                return
+            latest = info.get("latest_version") or info.get("tag_name") or APP_VERSION
+            if not info.get("update_available"):
+                msg = f"当前版本 v{APP_VERSION} 已是最新版本。"
+                self.model_upd_log.appendPlainText(msg)
+                QMessageBox.information(self, "检查更新", msg)
+                return
+            notes = (info.get("release_notes") or "").strip()[:400]
+            reply = QMessageBox.question(
+                self,
+                "发现新版本",
+                f"检测到新版本 {latest}（当前 v{APP_VERSION}）。\n\n{notes}\n\n是否立即在后台下载并自动安装？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply == QMessageBox.StandardButton.Yes and updater and hasattr(updater, "perform_update"):
+                self.model_upd_log.appendPlainText(f"正在后台下载 {latest} 安装包并准备静默覆盖升级...")
+                self._run_bg(
+                    "下载并安装更新",
+                    lambda: json.dumps(updater.perform_update(apply=True), ensure_ascii=False),
+                    lambda uo, ue: self.model_upd_log.appendPlainText(f"[升级失败] {ue}" if ue else f"[升级状态] {uo}"),
+                )
+        self._run_bg("检查更新", _job, _done)
     def _on_ai_chunk(self, chunk: str):
         if hasattr(self, "analysis_out") and chunk:
             cur = self.analysis_out.textCursor()
@@ -1159,17 +1286,22 @@ class InvestmentAgentWindow(QMainWindow):
             self.analysis_out.appendPlainText("\n\n=== 🤖 AI 流式深度解读 ===\n")
         prompt = f"请基于以下宏观与市场分析报告进行深度解读，给出核心逻辑、关键风险与配置建议：\n\n{base_text[:6000]}" if base_text else "请结合最新宏观与大类资产数据生成一份结构化投研深度解读报告。"
         messages = [{"role": "system", "content": "你是专业的宏观与多资产配置投研分析师，请使用中文 Markdown 输出分析。"}, {"role": "user", "content": prompt}]
+        sys_prompt = "你是专业的全球宏观与多资产配置投研分析师，请使用结构化中文 Markdown 输出深度解读与配置建议。"
         def _job():
             if llm_providers and hasattr(llm_providers, "stream_chat_completion"):
-                cfg = env_config.load_env_dict() if (env_config and hasattr(env_config, "load_env_dict")) else {}
-                provider = cfg.get("LLM_PROVIDER", "") or (self.cmb_provider.currentText() if hasattr(self, "cmb_provider") else "")
-                model = cfg.get("LLM_MODEL", "") or (self.ed_model_name.text().strip() if hasattr(self, "ed_model_name") else "")
-                base_url = cfg.get("LLM_BASE_URL", "") or (self.ed_base_url.text().strip() if hasattr(self, "ed_base_url") else "")
-                api_key = cfg.get("LLM_API_KEY", "") or (self.ed_api_key.text().strip() if hasattr(self, "ed_api_key") else "")
-                try:
-                    return str(llm_providers.stream_chat_completion(messages=messages, provider=provider or None, model=model or None, base_url=base_url or None, api_key=api_key or None, on_chunk=lambda c: self.signals.chunk_signal.emit(str(c))) or "")
-                except TypeError:
-                    return str(llm_providers.stream_chat_completion(messages, on_chunk=lambda c: self.signals.chunk_signal.emit(str(c))) or "")
+                ui_cfg = self._collect_llm_cfg() if hasattr(self, "cmb_provider") else {}
+                cfg = llm_providers.resolve_llm_config(
+                    provider=ui_cfg.get("provider") or None,
+                    base_url=ui_cfg.get("base_url") or None,
+                    model=ui_cfg.get("model") or None,
+                    api_key=ui_cfg.get("api_key") or None,
+                ) if hasattr(llm_providers, "resolve_llm_config") else None
+                return str(llm_providers.stream_chat_completion(
+                    prompt=prompt,
+                    system_prompt=sys_prompt,
+                    config=cfg,
+                    on_chunk=lambda c: self.signals.chunk_signal.emit(str(c)),
+                ) or "")
             return "llm_providers.stream_chat_completion 不可用"
         self._run_bg("AI 流式深度解读", _job, lambda out, err: self.analysis_out.appendPlainText(f"\n[错误] {err}") if (err and hasattr(self, "analysis_out")) else None)
 
@@ -1216,7 +1348,7 @@ class InvestmentAgentWindow(QMainWindow):
                         pct, msg = 50, " ".join(str(a) for a in args)
                     self.signals.progress_signal.emit(max(0, min(100, pct)), msg)
                 try:
-                    res = data_sources.run_macro_update_with_progress(group=group_key, on_progress=_cb)
+                    res = data_sources.run_macro_update_with_progress(group=group_key, progress_cb=_cb)
                 except TypeError:
                     try:
                         res = data_sources.run_macro_update_with_progress(group_key, _cb)
