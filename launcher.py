@@ -11,12 +11,21 @@ from pathlib import Path
 
 
 def _redirect_stdio() -> None:
+    os.environ["PYTHONUTF8"] = "1"
+    os.environ["PYTHONIOENCODING"] = "utf-8"
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     if sys.stdout is not None and sys.stderr is not None:
         return
     try:
         log_dir = Path.home() / ".investment_agent"
         log_dir.mkdir(parents=True, exist_ok=True)
-        log_file = open(log_dir / "app.log", "a", encoding="utf-8", buffering=1)
+        log_file = open(log_dir / "app.log", "a", encoding="utf-8", errors="replace", buffering=1)
         if sys.stdout is None:
             sys.stdout = log_file
         if sys.stderr is None:
@@ -80,12 +89,76 @@ def _start_api(port: int) -> None:
         print(f"[local_api] stopped on port {port}: {exc}", file=sys.stderr)
 
 
+def _patch_frozen_subprocess() -> None:
+    if not getattr(sys, "frozen", False):
+        return
+    _orig_run = subprocess.run
+    _orig_popen = subprocess.Popen
+    _no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+
+    def _rewrite_args(cmd_args: Any) -> Any:
+        if isinstance(cmd_args, (list, tuple)) and len(cmd_args) >= 2:
+            first = str(cmd_args[0])
+            second = str(cmd_args[1])
+            if (
+                os.path.normcase(os.path.abspath(first)) == os.path.normcase(os.path.abspath(sys.executable))
+                and not second.startswith("-")
+                and second.endswith(".py")
+            ):
+                if os.path.basename(second) == "ia_cli.py":
+                    return [sys.executable, "--mode", "cli", *[str(x) for x in cmd_args[2:]]]
+                return [sys.executable, "--mode", "script", second, *[str(x) for x in cmd_args[2:]]]
+        return cmd_args
+
+    def _patched_run(*popenargs: Any, **kwargs: Any):
+        if popenargs:
+            popenargs = (_rewrite_args(popenargs[0]), *popenargs[1:])
+        elif "args" in kwargs:
+            kwargs["args"] = _rewrite_args(kwargs["args"])
+        if sys.platform == "win32":
+            kwargs.setdefault("creationflags", _no_win)
+        if kwargs.get("text") or kwargs.get("universal_newlines"):
+            kwargs.setdefault("encoding", "utf-8")
+            kwargs.setdefault("errors", "replace")
+        env = dict(kwargs.get("env") or os.environ)
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        kwargs["env"] = env
+        return _orig_run(*popenargs, **kwargs)
+
+    def _patched_popen(*popenargs: Any, **kwargs: Any):
+        if popenargs:
+            popenargs = (_rewrite_args(popenargs[0]), *popenargs[1:])
+        elif "args" in kwargs:
+            kwargs["args"] = _rewrite_args(kwargs["args"])
+        if sys.platform == "win32":
+            kwargs.setdefault("creationflags", _no_win)
+        if kwargs.get("text") or kwargs.get("universal_newlines"):
+            kwargs.setdefault("encoding", "utf-8")
+            kwargs.setdefault("errors", "replace")
+        env = dict(kwargs.get("env") or os.environ)
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        kwargs["env"] = env
+        return _orig_popen(*popenargs, **kwargs)
+
+    subprocess.run = _patched_run
+    subprocess.Popen = _patched_popen
+
+
+import subprocess
+_patch_frozen_subprocess()
+
+
 def _run_script(script_rel: str, script_args: list[str]) -> int:
-    candidates = [
+    p_in = Path(script_rel)
+    candidates = [p_in] if p_in.is_absolute() else []
+    candidates.extend([
         BASE_DIR / script_rel,
-        BASE_DIR / "scripts" / Path(script_rel).name,
+        BASE_DIR / "scripts" / p_in.name,
         Path.cwd() / script_rel,
-    ]
+        Path.cwd() / "scripts" / p_in.name,
+    ])
     target = next((p for p in candidates if p.is_file()), None)
     if target is None:
         print(f"Script not found: {script_rel}", file=sys.stderr)
@@ -121,6 +194,7 @@ def _run_self_test() -> int:
         _app = PySide6.QtWidgets.QApplication.instance() or PySide6.QtWidgets.QApplication([])
         assert not PySide6.QtGui.QIcon(str(ico_path)).isNull(), f"QIcon is null for {ico_path}"
         sources = data_sources.list_data_sources()
+        print("SELF_TEST_UTF8_EMOJI_OK 📊 🕐 ✅")
         print(f"SELF_TEST_OK version={updater.APP_VERSION} sources={len(sources)}")
         return 0
     except Exception:
