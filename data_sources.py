@@ -268,7 +268,7 @@ def run_ia_cli_command(args: list[str], timeout: int = 120) -> dict[str, Any]:
 
 
 def run_macro_update() -> dict[str, Any]:
-    return run_ia_cli_command(["update"], timeout=300)
+    return run_ia_cli_command(["update", "--yes", "--allow-revision", "--revision-reason", "desktop_ui_update"], timeout=600)
 
 
 def run_system_doctor() -> dict[str, Any]:
