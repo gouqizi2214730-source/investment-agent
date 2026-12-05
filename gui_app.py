@@ -113,6 +113,9 @@ def _py_cmd(script_rel: str, *args: str) -> list[str]:
 
 
 def _run_subprocess(cmd, cwd=None, timeout=180):
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     return subprocess.run(
         cmd,
         cwd=str(cwd or ROOT),
@@ -123,6 +126,7 @@ def _run_subprocess(cmd, cwd=None, timeout=180):
         timeout=timeout,
         check=False,
         creationflags=NO_WINDOW,
+        env=env,
     )
 
 
@@ -761,7 +765,7 @@ class InvestmentAgentWindow(QMainWindow):
             ("历史分位数 (history)", _py_cmd("ia_cli.py", "history")),
             ("跨国横向对比 (compare)", _py_cmd("ia_cli.py", "compare")),
             ("历史相似周期类比 (analog)", _py_cmd("ia_cli.py", "analog")),
-            ("运行 15 步周报管线 (run_weekly)", _py_cmd("run_weekly.py")),
+            ("运行 15 步周报管线 (run_weekly)", _py_cmd("run_weekly.py", "--allow-revision", "--revision-reason", "desktop_ui_run")),
         ]
         for label, cmd in cmds:
             b = QPushButton(label)
@@ -1000,7 +1004,7 @@ class InvestmentAgentWindow(QMainWindow):
         btn_test.clicked.connect(self._test_all_sources)
         btn_upd = QPushButton("一键 update 更新数据")
         btn_upd.setObjectName("SuccessBtn")
-        btn_upd.clicked.connect(lambda: self._run_source_cmd("update", _py_cmd("ia_cli.py", "update")))
+        btn_upd.clicked.connect(lambda: self._run_source_cmd("update", _py_cmd("ia_cli.py", "update", "--yes", "--allow-revision", "--revision-reason", "desktop_ui_update")))
         btn_doc = QPushButton("一键 doctor 诊断")
         btn_doc.clicked.connect(lambda: self._run_source_cmd("doctor", _py_cmd("ia_cli.py", "doctor")))
         hdr.addWidget(t)
