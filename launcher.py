@@ -164,8 +164,15 @@ def _run_script(script_rel: str, script_args: list[str]) -> int:
         print(f"Script not found: {script_rel}", file=sys.stderr)
         return 2
     sys.argv = [str(target)] + script_args
-    runpy.run_path(str(target), run_name="__main__")
-    return 0
+    try:
+        runpy.run_path(str(target), run_name="__main__")
+        return 0
+    except SystemExit as exc:
+        code = exc.code
+        return int(code) if isinstance(code, int) else (0 if code is None else 1)
+    except Exception:
+        traceback.print_exc(file=sys.stderr)
+        return 1
 
 
 def _run_self_test() -> int:
@@ -179,6 +186,8 @@ def _run_self_test() -> int:
         import llm_providers
         import updater
         import workbench_data  # noqa: F401
+        for _dep in ("yfinance", "akshare", "tushare", "fredapi", "finnhub", "feedparser", "xlrd", "bs4", "lxml", "pandas", "numpy", "requests", "tabulate"):
+            __import__(_dep)
 
         assert hasattr(llm_providers, "start_local_api_server")
         assert hasattr(updater, "check_for_updates") and hasattr(updater, "perform_upgrade")
@@ -224,9 +233,7 @@ def main() -> int:
         return _run_self_test()
 
     if args.mode == "cli":
-        sys.argv = [str(BASE_DIR / "ia_cli.py")] + unknown
-        runpy.run_path(str(BASE_DIR / "ia_cli.py"), run_name="__main__")
-        return 0
+        return _run_script("ia_cli.py", unknown)
 
     if args.mode == "script":
         if not unknown:
