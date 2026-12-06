@@ -644,13 +644,77 @@ class InvestmentAgentWindow(QMainWindow):
 
     def _load_macro_data(self):
         snap = {}
-        if workbench_data and hasattr(workbench_data, "load_snapshot_summary"):
+        if workbench_data and hasattr(workbench_data, "latest_snapshot"):
             try:
-                snap = workbench_data.load_snapshot_summary() or {}
+                raw_snap, _path_or_reason = workbench_data.latest_snapshot(str(ROOT))
+                if not raw_snap and WORK_DIR != ROOT:
+                    raw_snap, _path_or_reason = workbench_data.latest_snapshot(str(WORK_DIR))
+                reg = workbench_data.load_registry(str(ROOT)) if hasattr(workbench_data, "load_registry") else {"metrics": [], "by_id": {}}
+                if raw_snap:
+                    facts_by_id = {f.get("metric_id"): f for f in (raw_snap.get("facts") or []) if isinstance(f, dict)}
+                    ind_list = []
+                    for m in reg.get("metrics") or []:
+                        if m.get("status") != "active":
+                            continue
+                        mid = m.get("metric_id", "")
+                        f = facts_by_id.get(mid)
+                        if f:
+                            ind_list.append({
+                                "region": m.get("economy", ""),
+                                "id": mid,
+                                "name": f.get("display_name") or m.get("display_name", mid),
+                                "value": f.get("value"),
+                                "unit": f.get("unit") or m.get("unit", ""),
+                                "date": f.get("observation_date", ""),
+                                "status": f.get("quality_status", "ok"),
+                            })
+                        else:
+                            ind_list.append({
+                                "region": m.get("economy", ""),
+                                "id": mid,
+                                "name": m.get("display_name", mid),
+                                "value": None,
+                                "unit": m.get("unit", ""),
+                                "date": "—",
+                                "status": "missing",
+                            })
+                    mw_rows = []
+                    if hasattr(workbench_data, "market_window_rows"):
+                        for r in workbench_data.market_window_rows(raw_snap, reg, root=str(ROOT))[:40]:
+                            mid = r.get("ID", "")
+                            series_vals, series_dates = [], []
+                            if mid and hasattr(workbench_data, "metric_series"):
+                                try:
+                                    s_info = workbench_data.metric_series(mid, snapshot=raw_snap, root=str(ROOT)) or {}
+                                    pts = s_info.get("series") or []
+                                    series_dates = [str(p[0]) for p in pts[-60:]]
+                                    series_vals = [float(p[1]) for p in pts[-60:]]
+                                except Exception:
+                                    pass
+                            mw_rows.append({
+                                "name": f"{r.get('指标', mid)} ({mid})",
+                                "latest": r.get("当前值", "—"),
+                                "1m": r.get("1m变化", "—"),
+                                "3m": r.get("3m变化", "—"),
+                                "1y": r.get("1y变化", "—"),
+                                "5y": r.get("5y变化", "—"),
+                                "series": series_vals or [1.0, 1.0],
+                                "dates": series_dates,
+                                "unit": "",
+                            })
+                    gate_obj = raw_snap.get("gate_a") or {}
+                    snap = {
+                        "snapshot_date": raw_snap.get("target_date") or raw_snap.get("research_as_of"),
+                        "gate_a_status": gate_obj.get("status", "PASS"),
+                        "total_indicators": len(ind_list),
+                        "indicators": ind_list,
+                        "market_windows": mw_rows,
+                    }
             except Exception:
                 snap = {}
         if not snap:
             snap = _read_json("data/latest_snapshot.json") or _read_json("data/macro_snapshot.json")
+        self.status_badge.setText(f"● 快照已刷新 ({datetime.now().strftime('%H:%M:%S')})")
 
         self.kpi_date.setText(str(snap.get("snapshot_date") or snap.get("date") or datetime.now().strftime("%Y-%m-%d")))
         gate = snap.get("gate_a_status") or snap.get("gate_a") or "PASS"
@@ -1415,7 +1479,7 @@ class InvestmentAgentWindow(QMainWindow):
                 self.signals.progress_signal.emit(100, "增量更新完成")
                 return str(res)
             return "data_sources.run_macro_update_with_progress 不可用"
-        self._run_bg("增量更新数据源", _job, lambda out, err: self.sources_log.appendPlainText(out or err or "完成") if hasattr(self, "sources_log") else None)
+        self._run_bg("增量更新数据源", _job, lambda out, err: (self.sources_log.appendPlainText(out or err or "完成") if hasattr(self, "sources_log") else None, self._load_macro_data()))
 
     def _on_source_progress(self, pct: int, msg: str):
         if hasattr(self, "src_progress"):
