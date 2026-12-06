@@ -714,6 +714,56 @@ class InvestmentAgentWindow(QMainWindow):
                 snap = {}
         if not snap:
             snap = _read_json("data/latest_snapshot.json") or _read_json("data/macro_snapshot.json")
+
+        # 融合五大央行 (HKMA / BOJ / Fed / ECB / BIS) 实时缓存数据到宏观全景与多窗口走势图
+        cb_cache = data_sources.load_cached_central_banks() if (data_sources and hasattr(data_sources, "load_cached_central_banks")) else {}
+        cb_metrics = cb_cache.get("metrics") or []
+        if not cb_metrics and data_sources and hasattr(data_sources, "fetch_and_cache_central_banks"):
+            def _bg_cb():
+                data_sources.fetch_and_cache_central_banks()
+                return "ok"
+            threading.Thread(target=_bg_cb, daemon=True).start()
+        if cb_metrics:
+            cur_inds = snap.get("indicators") or []
+            if isinstance(cur_inds, dict):
+                cur_inds = [{"id": k, **v} if isinstance(v, dict) else {"id": k, "value": v} for k, v in cur_inds.items()]
+            existing_ids = {x.get("id") for x in cur_inds if isinstance(x, dict)}
+            for cm in cb_metrics:
+                if cm.get("id") not in existing_ids:
+                    cur_inds.insert(0, {
+                        "region": cm.get("region", ""),
+                        "id": cm.get("id", ""),
+                        "name": f"[{cm.get('bank', '')}] {cm.get('name', '')}",
+                        "value": cm.get("value"),
+                        "unit": cm.get("unit", ""),
+                        "date": cm.get("date", ""),
+                        "status": cm.get("status", "PASS"),
+                    })
+            snap["indicators"] = cur_inds
+            snap["total_indicators"] = len(cur_inds)
+
+            cur_mw = snap.get("market_windows") or []
+            for cm in cb_metrics:
+                ser = cm.get("series") or []
+                if len(ser) >= 4:
+                    first_v, last_v = float(ser[0]), float(ser[-1])
+                    mid_v = float(ser[max(0, len(ser) - 5)])
+                    u = cm.get("unit", "")
+                    diff_recent = f"{last_v - mid_v:+.2f}{u}" if u == "%" else f"{(last_v / mid_v - 1.0) * 100:+.2f}%" if mid_v else "—"
+                    diff_total = f"{last_v - first_v:+.2f}{u}" if u == "%" else f"{(last_v / first_v - 1.0) * 100:+.2f}%" if first_v else "—"
+                    cur_mw.append({
+                        "name": f"[{cm.get('bank', '').split()[0]}] {cm.get('name', '')}",
+                        "latest": f"{cm.get('value')}{u}",
+                        "1m": diff_recent,
+                        "3m": diff_total,
+                        "1y": diff_total,
+                        "5y": "实时央行序列",
+                        "series": ser,
+                        "dates": cm.get("dates") or [],
+                        "unit": u,
+                    })
+            snap["market_windows"] = cur_mw
+
         self.status_badge.setText(f"● 快照已刷新 ({datetime.now().strftime('%H:%M:%S')})")
 
         self.kpi_date.setText(str(snap.get("snapshot_date") or snap.get("date") or datetime.now().strftime("%Y-%m-%d")))
@@ -837,6 +887,10 @@ class InvestmentAgentWindow(QMainWindow):
                 b.setObjectName("SuccessBtn")
             b.clicked.connect(lambda _=False, l=label, c=cmd: self._run_cli_analysis(l, c))
             btn_bar.addWidget(b)
+        btn_cb = QPushButton("🏦 五大央行利差与流动性分析")
+        btn_cb.setObjectName("PrimaryBtn")
+        btn_cb.clicked.connect(self._run_central_bank_analysis)
+        btn_bar.addWidget(btn_cb)
         btn_ai = QPushButton("🤖 AI 流式深度解读")
         btn_ai.clicked.connect(self._run_ai_stream)
         btn_bar.addWidget(btn_ai)
@@ -854,6 +908,65 @@ class InvestmentAgentWindow(QMainWindow):
         self.analysis_out.setPlaceholderText("点击上方按钮，将在后台线程静默执行（CREATE_NO_WINDOW，无黑框弹出）并在此展示结构化结果...")
         lay.addWidget(self.analysis_out, 1)
         return w
+
+    def _format_central_bank_report(self, payload: dict) -> str:
+        lines = [
+            "======================================================================",
+            f"🏦 全球五大央行 (HKMA / BOJ / Fed / ECB / BIS) 利率、汇率与流动性实时专题报告",
+            f"生成时间: {payload.get('updated_at') or datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            "======================================================================",
+        ]
+        banks = payload.get("banks") or {}
+        bank_order = [
+            ("hkma", "🇭🇰 HKMA 香港金管局 — 港元利率 (HIBOR)、联系汇率 (USD/HKD)、银行体系总结余与货币基础"),
+            ("boj", "🇯🇵 BOJ 日本央行 — 日元无担保隔夜利率、10Y JGB、央行总资产/货币基础、TANKAN 景气与日元汇率"),
+            ("fed", "🇺🇸 Federal Reserve 美国美联储 — 美元利率 (EFFR/SOFR)、M2 货币供应量、H.4.1 资产负债表与 ON RRP"),
+            ("ecb", "🇪🇺 European Central Bank 欧洲央行 — 欧元存款便利利率 (DFR)、欧元区 M3、欧元体系总资产与 EUR/USD"),
+            ("bis", "🌐 BIS 国际清算银行 — 美/欧/日/中/港实际有效汇率指数 (REER) 与私营非金融部门信贷/GDP 比率"),
+        ]
+        by_id = {m.get("id"): m for m in (payload.get("metrics") or []) if isinstance(m, dict)}
+        for bid, title in bank_order:
+            b = banks.get(bid) or {}
+            lines.append(f"\n### {title}")
+            m_list = b.get("metrics") or []
+            if not m_list:
+                lines.append("  - [暂未拉取或网络超时]")
+                continue
+            for m in m_list:
+                lines.append(f"  • {m.get('name')} ({m.get('id')}): {m.get('value')} {m.get('unit')}  [观测日: {m.get('date')}]")
+
+        # 计算核心跨国利差与联系汇率套息空间
+        lines.append("\n### 📊 跨国央行政策利差与流动性传导衍生诊断")
+        effr = (by_id.get("FED_EFFR") or {}).get("value")
+        hibor_on = (by_id.get("HKMA_HIBOR_ON") or {}).get("value")
+        hibor_1m = (by_id.get("HKMA_HIBOR_1M") or {}).get("value")
+        usdhkd = (by_id.get("HKMA_USDHKD") or {}).get("value")
+        aggr_bal = (by_id.get("HKMA_AGGR_BAL") or {}).get("value")
+        boj_rate = (by_id.get("BOJ_CALL_RATE") or {}).get("value")
+        ecb_dfr = (by_id.get("ECB_DFR_RATE") or {}).get("value")
+        if effr is not None and hibor_1m is not None:
+            spread_hk = round(float(effr) - float(hibor_1m), 2)
+            lines.append(f"  • 美港利差 (Fed EFFR - 1M HIBOR): {spread_hk:+.2f} 个百分点 (EFFR={effr}%, 1M HIBOR={hibor_1m}%, 隔夜 HIBOR={hibor_on}%)")
+        if usdhkd is not None and aggr_bal is not None:
+            band_pos = round((float(usdhkd) - 7.75) / (7.85 - 7.75) * 100, 1)
+            lines.append(f"  • 港元联系汇率区间位置 (7.75~7.85): 当前 USD/HKD={usdhkd} (处于弱方兑换保证区间 {band_pos}% 分位)，香港银行体系总结余={aggr_bal} 百万港元")
+        if effr is not None and boj_rate is not None:
+            lines.append(f"  • 美日政策利差 (Fed EFFR - BOJ Call Rate): {float(effr) - float(boj_rate):+.2f} 个百分点 (日元套息交易核心驱动锚)")
+        if effr is not None and ecb_dfr is not None:
+            lines.append(f"  • 美欧政策利差 (Fed EFFR - ECB DFR): {float(effr) - float(ecb_dfr):+.2f} 个百分点")
+        return "\n".join(lines)
+
+    def _run_central_bank_analysis(self):
+        self.analysis_out.setPlainText("正在实时拉取五大央行 (HKMA / BOJ / Fed / ECB / BIS) 最新利率、汇率、货币供应与资产负债表数据...")
+        def _job():
+            if data_sources and hasattr(data_sources, "fetch_and_cache_central_banks"):
+                payload = data_sources.fetch_and_cache_central_banks()
+                return self._format_central_bank_report(payload)
+            return "data_sources.fetch_and_cache_central_banks 不可用"
+        def _done(out, err):
+            self.analysis_out.setPlainText(err if err else out)
+            self._load_macro_data()
+        self._run_bg("五大央行实时分析", _job, _done)
 
     def _run_cli_analysis(self, label: str, cmd: list):
         self.analysis_out.setPlainText(f"正在后台执行: {label} ...\n命令: {' '.join(cmd)}")
@@ -1154,23 +1267,35 @@ class InvestmentAgentWindow(QMainWindow):
         form = QFormLayout(form_box)
         self.src_inputs = {}
         fields = [
-            ("FRED_API_KEY", "FRED API Key"),
-            ("TUSHARE_TOKEN", "Tushare Token"),
-            ("AKSHARE_ENABLED", "AkShare (true/false)"),
-            ("YAHOO_PROXY", "Yahoo Finance 代理 (127.0.0.1:7890)"),
-            ("FINNHUB_API_KEY", "Finnhub API Key"),
-            ("ALPHAVANTAGE_API_KEY", "AlphaVantage API Key"),
-            ("ECB_EUROSTAT_ENDPOINT", "ECB / Eurostat 接口地址"),
-            ("BOJ_ENDPOINT", "BOJ 日本央行接口地址"),
-            ("HKMA_ENDPOINT", "HKMA 香港金管局接口地址"),
-            ("CUSTOM_SOURCE_URL", "自定义数据源 URL"),
+            ("HKMA_ENDPOINT", "🇭🇰 HKMA 香港金管局 (港元利率/汇率/银行流动性)", "hkma"),
+            ("BOJ_ENDPOINT", "🇯🇵 BOJ 日本央行 (日元利率/货币基础/TANKAN/汇率)", "boj"),
+            ("FED_ENDPOINT", "🇺🇸 Federal Reserve 美国美联储 (美元利率/M2/资产负债表)", "fed"),
+            ("ECB_EUROSTAT_ENDPOINT", "🇪🇺 European Central Bank 欧洲央行 (欧元利率/M3/金融市场)", "ecb"),
+            ("BIS_ENDPOINT", "🌐 BIS 国际清算银行 (全球政策利率/有效汇率/信贷占比)", "bis"),
+            ("FRED_API_KEY", "FRED API Key (可选，留空走美联储免密钥通道)", "fred"),
+            ("TUSHARE_TOKEN", "Tushare Token (可选，留空走 AkShare)", "tushare"),
+            ("AKSHARE_ENABLED", "AkShare 开关 (true/false，A股/港股/社融)", "akshare"),
+            ("YAHOO_PROXY", "Yahoo Finance 本地代理 (如 127.0.0.1:7890)", "yfinance"),
+            ("FINNHUB_API_KEY", "Finnhub API Key (可选)", "finnhub"),
+            ("ALPHAVANTAGE_API_KEY", "AlphaVantage API Key (可选)", "alphavantage"),
+            ("CUSTOM_SOURCE_URL", "自定义数据源 URL", "custom"),
         ]
-        for key, label in fields:
+        self.src_tabs = tabs
+        for key, label, test_id in fields:
+            row_w = QWidget()
+            row_l = QHBoxLayout(row_w)
+            row_l.setContentsMargins(0, 0, 0, 0)
+            row_l.setSpacing(8)
             le = QLineEdit()
             if "KEY" in key or "TOKEN" in key:
                 le.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
             self.src_inputs[key] = le
-            form.addRow(label, le)
+            btn_single = QPushButton("⚡ 测试此接口")
+            btn_single.setFixedWidth(115)
+            btn_single.clicked.connect(lambda _=False, tid=test_id, lbl=label: self._test_single_source(tid, lbl))
+            row_l.addWidget(le, 1)
+            row_l.addWidget(btn_single)
+            form.addRow(label, row_w)
         form_scroll.setWidget(form_box)
         tabs.addTab(form_scroll, "数据源配置表单")
 
@@ -1223,6 +1348,26 @@ class InvestmentAgentWindow(QMainWindow):
                 self.sources_log.appendPlainText(f"保存失败: {exc}")
                 return
         self.sources_log.appendPlainText(f"[{datetime.now().strftime('%H:%M:%S')}] 数据源接口配置已持久化保存至 .env 与 data_sources_config.json。")
+
+    def _test_single_source(self, source_id: str, label: str):
+        self._save_sources_config()
+        if hasattr(self, "src_tabs"):
+            self.src_tabs.setCurrentIndex(2)
+        self.sources_log.appendPlainText(f"\n>>> 正在单独测试 [{label}] ({source_id})...")
+        def _job():
+            if data_sources and hasattr(data_sources, "test_data_source"):
+                res = data_sources.test_data_source(source_id)
+                icon = "✅" if res.get("ok") else "❌"
+                lines = [f"{icon} [{label}] 测试结果: {res.get('message', '')}"]
+                for m in (res.get("metrics") or []):
+                    lines.append(f"   • [{m.get('category', '')}] {m.get('name')} ({m.get('id')}): {m.get('value')} {m.get('unit')}  (日期: {m.get('date')})")
+                return "\n".join(lines)
+            return "test_data_source 不可用"
+        def _done(out, err):
+            self.sources_log.appendPlainText(err if err else out)
+            if source_id in ("hkma", "boj", "fed", "ecb", "bis"):
+                self._load_macro_data()
+        self._run_bg(f"测试 {source_id}", _job, _done)
 
     def _test_all_sources(self):
         self.sources_log.setPlainText("正在并发测试全部数据源连通性...")
@@ -1485,7 +1630,19 @@ class InvestmentAgentWindow(QMainWindow):
         base_text = self.analysis_out.toPlainText().strip() if hasattr(self, "analysis_out") else ""
         if hasattr(self, "analysis_out"):
             self.analysis_out.appendPlainText("\n\n=== 🤖 AI 流式深度解读 ===\n")
-        prompt = f"请基于以下宏观与市场分析报告进行深度解读，给出核心逻辑、关键风险与配置建议：\n\n{base_text[:6000]}" if base_text else "请结合最新宏观与大类资产数据生成一份结构化投研深度解读报告。"
+        cb_summary = ""
+        if data_sources and hasattr(data_sources, "load_cached_central_banks"):
+            cb_cache = data_sources.load_cached_central_banks()
+            if cb_cache.get("metrics"):
+                cb_summary = "\n\n【五大央行 (HKMA/BOJ/Fed/ECB/BIS) 实时数据底座】:\n" + "\n".join(
+                    f"- [{m.get('bank')}] {m.get('name')}: {m.get('value')} {m.get('unit')} ({m.get('date')})"
+                    for m in (cb_cache.get("metrics") or [])[:30]
+                )
+        prompt = (
+            f"请基于以下宏观、五大央行流动性与市场分析报告进行深度解读，给出跨国利差、汇率传导、流动性拐点与大类资产配置建议：\n\n{base_text[:5500]}{cb_summary}"
+            if (base_text or cb_summary)
+            else "请结合最新全球五大央行 (HKMA/BOJ/Fed/ECB/BIS) 宏观与大类资产数据生成一份结构化投研深度解读报告。"
+        )
         messages = [{"role": "system", "content": "你是专业的宏观与多资产配置投研分析师，请使用中文 Markdown 输出分析。"}, {"role": "user", "content": prompt}]
         sys_prompt = "你是专业的全球宏观与多资产配置投研分析师，请使用结构化中文 Markdown 输出深度解读与配置建议。"
         def _job():
