@@ -783,7 +783,7 @@ class InvestmentAgentWindow(QMainWindow):
             item = self._mkt_cache[row]
             series = item.get("series") or [1.0, 1.02, 1.01, 1.05]
             labels = item.get("dates") or [f"T-{len(series)-1-i}" for i in range(len(series))]
-        self.trend_chart.set_data(f"{item.get('name', '资产')} 走势", labels, series)
+            self.trend_chart.set_data(f"{item.get('name', '资产')} 走势", labels, series)
             
     def _on_secondary_changed(self):
         idx = self.sec_combo.currentData() if hasattr(self, "sec_combo") else ""
@@ -827,7 +827,7 @@ class InvestmentAgentWindow(QMainWindow):
         cmds = [
             ("边际变化 (changes)", _py_cmd("ia_cli.py", "changes")),
             ("历史分位数 (history)", _py_cmd("ia_cli.py", "history")),
-            ("跨国横向对比 (compare)", _py_cmd("ia_cli.py", "compare")),
+            ("跨国横向对比 (compare)", _py_cmd("ia_cli.py", "compare", "--economies", "US,CN,EA,JP,HK")),
             ("历史相似周期类比 (analog)", _py_cmd("ia_cli.py", "analog")),
             ("运行 15 步周报管线 (run_weekly)", _py_cmd("run_weekly.py", "--allow-revision", "--revision-reason", "desktop_ui_run")),
         ]
@@ -899,24 +899,30 @@ class InvestmentAgentWindow(QMainWindow):
         return w
 
     def _load_transmission_data(self):
-        data = _read_json("data/transmission_map.json") or _read_json("data/global_transmission_map.json")
-        strong = data.get("strong_edges") or data.get("edges") or []
-        zero = data.get("near_zero_channels") or data.get("unsupported_edges") or []
-        self.lbl_e1.setText(f"{sum(1 for e in strong if str(e.get('evidence', e.get('badge', ''))).startswith('E1'))} 条")
-        self.lbl_e2.setText(f"{sum(1 for e in strong if str(e.get('evidence', e.get('badge', ''))).startswith('E2'))} 条")
+        data = _read_json("config/transmission_edges.json") or _read_json("data/transmission_map.json")
+        all_edges = data.get("edges") or data.get("strong_edges") or []
+        strong = [e for e in all_edges if e.get("category") != "near_zero" and not str(e.get("evidence_level", "")).startswith("E3")]
+        zero = (data.get("near_zero_channels") or data.get("unsupported_edges") or []) + [
+            e for e in all_edges if e.get("category") == "near_zero" or str(e.get("evidence_level", "")).startswith("E3")
+        ]
+        self.lbl_e1.setText(f"{sum(1 for e in all_edges if str(e.get('evidence_level', e.get('evidence', ''))).startswith('E1'))} 条")
+        self.lbl_e2.setText(f"{sum(1 for e in all_edges if str(e.get('evidence_level', e.get('evidence', ''))).startswith('E2'))} 条")
         self.lbl_e3.setText(f"{len(zero)} 条")
 
         self.tbl_strong_edges.setRowCount(len(strong))
         for r, e in enumerate(strong):
             pair = e.get("pair") or f"{e.get('from', '')} -> {e.get('to', '')}"
-            vals = [pair, e.get("channel", ""), e.get("r", ""), e.get("n", ""), e.get("window", ""), e.get("qb_source", ""), e.get("badge", e.get("evidence", "E1"))]
+            ch = e.get("channel_label") or e.get("channel") or e.get("note", "")
+            ev = e.get("evidence_level") or e.get("badge") or e.get("evidence", "E1")
+            vals = [pair, ch, e.get("r", ""), e.get("n", ""), e.get("window", ""), e.get("qb_source", ""), ev]
             for c, v in enumerate(vals):
                 self.tbl_strong_edges.setItem(r, c, QTableWidgetItem(str(v)))
 
         self.tbl_zero_edges.setRowCount(len(zero))
         for r, e in enumerate(zero):
             pair = e.get("pair") or f"{e.get('from', '')} -> {e.get('to', '')}"
-            vals = [pair, e.get("channel", ""), e.get("r", ""), e.get("n", ""), "本地数据不支持"]
+            ch = e.get("channel_label") or e.get("channel") or e.get("note", "")
+            vals = [pair, ch, e.get("r", ""), e.get("n", ""), e.get("evidence_level") or "E3 / 近零不支持"]
             for c, v in enumerate(vals):
                 cell = QTableWidgetItem(str(v))
                 if c == 4:
@@ -924,7 +930,12 @@ class InvestmentAgentWindow(QMainWindow):
                     cell.setBackground(QColor("#7F1D1D"))
                 self.tbl_zero_edges.setItem(r, c, cell)
 
-        self.txt_trans_summary.setPlainText(str(data.get("summary") or json.dumps(data.get("findings", []), ensure_ascii=False, indent=2) or "暂无传导地图摘要"))
+        summary_obj = {
+            "structural_summary": data.get("structural_summary"),
+            "mechanism_findings": data.get("mechanism_findings"),
+            "evidence_grading": data.get("evidence_grading"),
+        }
+        self.txt_trans_summary.setPlainText(json.dumps(summary_obj, ensure_ascii=False, indent=2))
     # 4. 机构观点与交叉验证
     def _build_views_page(self) -> QWidget:
         w = QWidget()
@@ -959,40 +970,63 @@ class InvestmentAgentWindow(QMainWindow):
         return w
 
     def _load_views_data(self):
-        data = _read_json("data/institutional_views.json") or _read_json("data/views_matrix.json")
-        rows = data.get("views") or data.get("matrix") or []
+        rows = []
+        if workbench_data and hasattr(workbench_data, "views_matrix"):
+            try:
+                vm = workbench_data.views_matrix() or {}
+                for r in vm.get("rows") or []:
+                    rows.append({
+                        "view_id": r.get("view_id", ""),
+                        "institution": r.get("机构", ""),
+                        "topic": r.get("主题", ""),
+                        "stance": r.get("标题", ""),
+                        "source_type": "🏛️ 机构明示",
+                        "view_plausibility": f"核心观点 {r.get('核心观点数', 0)} 条 ({r.get('期限', '')})",
+                        "date": r.get("发布日", ""),
+                        "raw": r,
+                    })
+            except Exception:
+                pass
+        if not rows:
+            alloc = _read_json("config/allocation_views.json") or {}
+            for k, v in (alloc.get("views") or alloc if isinstance(alloc, dict) else {}).items():
+                if isinstance(v, dict):
+                    rows.append({
+                        "view_id": str(k),
+                        "institution": v.get("institution", "配置基准档案"),
+                        "topic": v.get("asset_class", str(k)),
+                        "stance": v.get("stance", v.get("direction", "neutral")),
+                        "source_type": "🏛️ 机构明示",
+                        "view_plausibility": str(v.get("confidence", v.get("status", "active"))),
+                        "date": str(v.get("updated_at", v.get("as_of", ""))),
+                        "raw": v,
+                    })
         self._views_cache = rows
         self.tbl_views_matrix.setRowCount(len(rows))
         for r, v in enumerate(rows):
-            src_type = "🏛️ 机构明示" if v.get("source_type", "explicit") in ("explicit", "institution", "🏛️ 机构明示") else "🤖 AI 推导"
-            vals = [v.get("institution", ""), v.get("topic", ""), v.get("stance", ""), src_type, v.get("view_plausibility", v.get("plausibility", "")), v.get("date", "")]
+            vals = [v.get("institution", ""), v.get("topic", ""), v.get("stance", ""), v.get("source_type", "🏛️ 机构明示"), v.get("view_plausibility", ""), v.get("date", "")]
             for c, val in enumerate(vals):
                 self.tbl_views_matrix.setItem(r, c, QTableWidgetItem(str(val)))
 
     def _on_view_row_clicked(self, row: int, _col: int):
         if hasattr(self, "_views_cache") and 0 <= row < len(self._views_cache):
             v = self._views_cache[row]
-            tag = "🏛️ 机构明示" if v.get("source_type", "explicit") in ("explicit", "institution", "🏛️ 机构明示") else "🤖 AI 推导"
-            self.txt_view_detail.setPlainText(f"来源类型: {tag}\n机构: {v.get('institution', '')}\n主题: {v.get('topic', '')}\nview_plausibility: {v.get('view_plausibility', '')}\n\n{json.dumps(v, ensure_ascii=False, indent=2)}")
+            self.txt_view_detail.setPlainText(json.dumps(v.get("raw") or v, ensure_ascii=False, indent=2))
 
     def _run_view_verifier(self):
         def _job():
-            p = _run_subprocess(_py_cmd("scripts/view_verifier.py"), timeout=180)
+            vid = ""
+            if hasattr(self, "_views_cache") and self._views_cache:
+                cand = self._views_cache[0].get("view_id", "")
+                if str(cand).startswith("VIEW-"):
+                    vid = str(cand)
+            if vid:
+                p = _run_subprocess(_py_cmd("scripts/view_verifier.py", vid, "--mode", "all"), timeout=180)
+                return p.stdout or p.stderr
+            p = _run_subprocess(_py_cmd("ia_cli.py", "views", "list"), timeout=120)
             return p.stdout or p.stderr
         def _done(out, err):
-            if err:
-                self.txt_view_detail.setPlainText(f"执行失败: {err}")
-                return
-            ver = _read_json("data/view_verification.json") or {}
-            ev = ver.get("evidences") or ver.get("results") or []
-            if ev:
-                self.tbl_verifier.setRowCount(len(ev))
-                for r, e in enumerate(ev):
-                    vals = [e.get("claim", ""), e.get("indicator", ""), e.get("observed", ""), e.get("verdict", ""), e.get("view_plausibility", "")]
-                    for c, val in enumerate(vals):
-                        self.tbl_verifier.setItem(r, c, QTableWidgetItem(str(val)))
-            else:
-                self.txt_view_detail.setPlainText(out)
+            self.txt_view_detail.setPlainText(f"执行失败: {err}" if err else (out or "验证完成（本地无 VIEW-* 机构档案时请先导入机构观点 JSON）"))
         self._run_bg("view_verifier", _job, _done)
 
     # 5. 独立研究与专题档案 (QB 链)
@@ -1034,17 +1068,40 @@ class InvestmentAgentWindow(QMainWindow):
         return w
 
     def _load_qb_data(self):
-        rmap = _read_json("data/research_map.json")
-        self.txt_research_map.setPlainText(json.dumps(rmap, ensure_ascii=False, indent=2) if rmap else "暂无 research_map.json 数据")
-        qb_rows = _read_jsonl("data/qb_chain.jsonl") or _read_jsonl("data/qb_archive.jsonl")
+        rmap = {}
+        if workbench_data and hasattr(workbench_data, "research_questions"):
+            try:
+                rmap = workbench_data.research_questions() or {}
+            except Exception:
+                rmap = {}
+        if not rmap:
+            rmap = _read_json("config/research_questions.json") or _read_json("data/research_map.json")
+        self.txt_research_map.setPlainText(json.dumps(rmap, ensure_ascii=False, indent=2) if rmap else "暂无研究十问配置数据")
+
+        qb_rows = []
+        if workbench_data and hasattr(workbench_data, "research_archive_rows"):
+            try:
+                for row in workbench_data.research_archive_rows(limit=100) or []:
+                    qb_rows.append({
+                        "id": row.get("query_id", ""),
+                        "date": row.get("创建时间", ""),
+                        "title": row.get("问题", ""),
+                        "status": row.get("关联前档", "已归档"),
+                        "content": row.get("研究正文", ""),
+                        "raw": row,
+                    })
+            except Exception:
+                pass
+        if not qb_rows:
+            qb_rows = _read_jsonl("data/qb_chain.jsonl") or _read_jsonl("data/qb_archive.jsonl")
         self._qb_cache = qb_rows
         self.tbl_qb.setRowCount(len(qb_rows))
         for r, item in enumerate(qb_rows):
             vals = [item.get("id", f"QB-{r+1}"), item.get("date", ""), item.get("title", item.get("question", "")), item.get("status", item.get("verdict", ""))]
             for c, val in enumerate(vals):
                 self.tbl_qb.setItem(r, c, QTableWidgetItem(str(val)))
-        an = _read_json("data/agent_native_research.json")
-        self.txt_agent_native.setPlainText(json.dumps(an, ensure_ascii=False, indent=2) if an else "暂无 Agent Native 专题研究记录")
+        an = _read_json("config/thesis.json") or _read_json("data/agent_native_research.json")
+        self.txt_agent_native.setPlainText(json.dumps(an, ensure_ascii=False, indent=2) if an else "暂无专题研究记录")
 
     def _on_qb_selected(self, row: int, _col: int):
         if hasattr(self, "_qb_cache") and 0 <= row < len(self._qb_cache):
@@ -1078,9 +1135,8 @@ class InvestmentAgentWindow(QMainWindow):
         lay.addLayout(hdr)
         prog_row = QHBoxLayout()
         self.cmb_src_group = QComboBox()
-        self.cmb_src_group.addItem("全部数据源 (all)", "all")
-        _groups = getattr(data_sources, "COLLECTOR_GROUPS", {}) if data_sources else {}
-        [self.cmb_src_group.addItem(f"{(v.get('name', k) if isinstance(v, dict) else k)} ({k})", k) for k, v in (_groups.items() if isinstance(_groups, dict) else [(g, g) for g in _groups])]
+        _groups = getattr(data_sources, "COLLECTOR_GROUPS", {}) if data_sources else {"all": {"label": "全部数据源"}}
+        [self.cmb_src_group.addItem(f"{(v.get('label') or v.get('name') or k if isinstance(v, dict) else k)} ({k})", k) for k, v in (_groups.items() if isinstance(_groups, dict) else [(g, g) for g in _groups])]
         btn_inc = QPushButton("⚡ 增量更新 (带进度)")
         btn_inc.setObjectName("PrimaryBtn")
         btn_inc.clicked.connect(self._run_macro_update_with_progress)
@@ -1129,26 +1185,29 @@ class InvestmentAgentWindow(QMainWindow):
 
     def _load_sources_data(self):
         cfg = {}
-        if env_config and hasattr(env_config, "load_env_dict"):
+        if data_sources and hasattr(data_sources, "load_data_source_config"):
             try:
-                cfg = env_config.load_env_dict() or {}
+                cfg = data_sources.load_data_source_config() or {}
             except Exception:
                 cfg = {}
         for k, le in self.src_inputs.items():
             le.setText(str(cfg.get(k) or os.environ.get(k, "")))
         mapping = []
-        if data_sources and hasattr(data_sources, "get_indicator_source_map"):
+        if data_sources and hasattr(data_sources, "get_registry_source_mapping"):
             try:
-                mapping = data_sources.get_indicator_source_map() or []
+                mapping = data_sources.get_registry_source_mapping() or []
             except Exception:
                 mapping = []
-        if not mapping:
-            mapping = _read_json("config/indicator_sources.json", [])
-        if isinstance(mapping, dict):
-            mapping = [{"id": k, **v} if isinstance(v, dict) else {"id": k, "primary": str(v)} for k, v in mapping.items()]
         self.tbl_source_map.setRowCount(len(mapping))
         for r, m in enumerate(mapping):
-            vals = [m.get("id", ""), m.get("name", ""), m.get("region", ""), m.get("primary", m.get("source", "")), m.get("fallback", ""), m.get("status", "ready")]
+            vals = [
+                m.get("id") or m.get("metric_id", ""),
+                m.get("name", ""),
+                m.get("region") or m.get("economy", ""),
+                m.get("primary") or m.get("source", ""),
+                m.get("fallback") or m.get("frequency", ""),
+                m.get("status", "active"),
+            ]
             for c, val in enumerate(vals):
                 self.tbl_source_map.setItem(r, c, QTableWidgetItem(str(val)))
 
@@ -1157,15 +1216,26 @@ class InvestmentAgentWindow(QMainWindow):
         for k, v in vals.items():
             if v:
                 os.environ[k] = v
-        if env_config and hasattr(env_config, "save_env_dict"):
+        if data_sources and hasattr(data_sources, "save_data_source_config"):
             try:
-                env_config.save_env_dict(vals)
-            except Exception:
-                pass
-        self.sources_log.appendPlainText(f"[{datetime.now().strftime('%H:%M:%S')}] 数据源配置已保存。")
+                data_sources.save_data_source_config(vals)
+            except Exception as exc:
+                self.sources_log.appendPlainText(f"保存失败: {exc}")
+                return
+        self.sources_log.appendPlainText(f"[{datetime.now().strftime('%H:%M:%S')}] 数据源接口配置已持久化保存至 .env 与 data_sources_config.json。")
 
     def _test_all_sources(self):
-        self._run_source_cmd("test_sources", _py_cmd("ia_cli.py", "doctor", "--check-sources"))
+        self.sources_log.setPlainText("正在并发测试全部数据源连通性...")
+        def _job():
+            if data_sources and hasattr(data_sources, "test_all_data_sources"):
+                results = data_sources.test_all_data_sources()
+                lines = [f"=== 数据源连通性测试 ({datetime.now().strftime('%H:%M:%S')}) ==="]
+                for item in results:
+                    icon = "✅" if item.get("ok") else "⚠️"
+                    lines.append(f"{icon} [{item.get('id')}] {item.get('message')}")
+                return "\n".join(lines)
+            return _run_subprocess(_py_cmd("ia_cli.py", "doctor"), timeout=120).stdout
+        self._run_bg("测试全部数据源", _job, lambda out, err: self.sources_log.setPlainText(err if err else (out or "测试完成")))
 
     def _run_source_cmd(self, name: str, cmd: list):
         self.sources_log.setPlainText(f"正在静默运行 {name} ...")
@@ -1202,6 +1272,7 @@ class InvestmentAgentWindow(QMainWindow):
         self.ed_model_name = QLineEdit("qwen2.5:14b")
         self.ed_api_key = QLineEdit()
         self.ed_api_key.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
+        self.cmb_provider.currentIndexChanged.connect(self._on_provider_combo_changed)
         self._load_saved_llm_ui()
         fl.addRow("模型厂商 / 本地引擎", self.cmb_provider)
         fl.addRow("API Base URL", self.ed_base_url)
@@ -1255,6 +1326,14 @@ class InvestmentAgentWindow(QMainWindow):
         self.model_upd_log.setReadOnly(True)
         lay.addWidget(self.model_upd_log, 1)
         return w
+
+    def _on_provider_combo_changed(self, idx: int):
+        if hasattr(self, "_provider_items") and 0 <= idx < len(self._provider_items):
+            _, _key, def_url, def_model = self._provider_items[idx]
+            if def_url:
+                self.ed_base_url.setText(def_url)
+            if def_model:
+                self.ed_model_name.setText(def_model)
 
     def _load_saved_llm_ui(self):
         if not (llm_providers and hasattr(llm_providers, "load_llm_config")):
