@@ -719,10 +719,15 @@ class InvestmentAgentWindow(QMainWindow):
         cb_cache = data_sources.load_cached_central_banks() if (data_sources and hasattr(data_sources, "load_cached_central_banks")) else {}
         cb_metrics = cb_cache.get("metrics") or []
         if not cb_metrics and data_sources and hasattr(data_sources, "fetch_and_cache_central_banks"):
-            def _bg_cb():
-                data_sources.fetch_and_cache_central_banks()
-                return "ok"
-            threading.Thread(target=_bg_cb, daemon=True).start()
+            if not getattr(self, "_cb_auto_fetching", False):
+                self._cb_auto_fetching = True
+                def _bg_cb():
+                    data_sources.fetch_and_cache_central_banks()
+                    return "ok"
+                def _after_cb(_o, _e):
+                    self._cb_auto_fetching = False
+                    self._load_macro_data()
+                self._run_bg("同步五大央行全量数据", _bg_cb, _after_cb)
         if cb_metrics:
             cur_inds = snap.get("indicators") or []
             if isinstance(cur_inds, dict):
@@ -887,7 +892,7 @@ class InvestmentAgentWindow(QMainWindow):
                 b.setObjectName("SuccessBtn")
             b.clicked.connect(lambda _=False, l=label, c=cmd: self._run_cli_analysis(l, c))
             btn_bar.addWidget(b)
-        btn_cb = QPushButton("🏦 五大央行利差与流动性分析")
+        btn_cb = QPushButton("🏦 五大央行全维度宏观分析")
         btn_cb.setObjectName("PrimaryBtn")
         btn_cb.clicked.connect(self._run_central_bank_analysis)
         btn_bar.addWidget(btn_cb)
@@ -957,23 +962,36 @@ class InvestmentAgentWindow(QMainWindow):
         return "\n".join(lines)
 
     def _run_central_bank_analysis(self):
-        self.analysis_out.setPlainText("正在实时拉取五大央行 (HKMA / BOJ / Fed / ECB / BIS) 最新利率、汇率、货币供应与资产负债表数据...")
+        self.analysis_out.setPlainText("正在实时拉取五大央行与国际组织 (HKMA / BOJ / Fed / ECB / BIS / IMF / Eurostat) 全维度宏观、利率、流动性、通胀、就业与地产数据...")
         def _job():
             if data_sources and hasattr(data_sources, "fetch_and_cache_central_banks"):
                 payload = data_sources.fetch_and_cache_central_banks()
+                if hasattr(data_sources, "build_central_bank_analysis_report"):
+                    return data_sources.build_central_bank_analysis_report(payload) + "\n\n" + self._format_central_bank_report(payload)
                 return self._format_central_bank_report(payload)
             return "data_sources.fetch_and_cache_central_banks 不可用"
         def _done(out, err):
             self.analysis_out.setPlainText(err if err else out)
             self._load_macro_data()
-        self._run_bg("五大央行实时分析", _job, _done)
+        self._run_bg("五大央行全维度分析", _job, _done)
 
     def _run_cli_analysis(self, label: str, cmd: list):
         self.analysis_out.setPlainText(f"正在后台执行: {label} ...\n命令: {' '.join(cmd)}")
         def _job():
             p = _run_subprocess(cmd, timeout=300)
-            return f"[Exit Code: {p.returncode}]\n{p.stdout}\n{p.stderr}".strip()
-        self._run_bg(label, _job, lambda out, err: self.analysis_out.setPlainText(err if err else out))
+            cli_out = f"[Exit Code: {p.returncode}]\n{p.stdout}\n{p.stderr}".strip()
+            if data_sources and hasattr(data_sources, "build_central_bank_analysis_report") and "run_weekly" not in label:
+                try:
+                    cb_rep = data_sources.build_central_bank_analysis_report()
+                    cli_out = f"{cli_out}\n\n{'='*72}\n{cb_rep}"
+                except Exception:
+                    pass
+            return cli_out
+        def _done(out, err):
+            self.analysis_out.setPlainText(err if err else out)
+            if "run_weekly" in label:
+                self._load_macro_data()
+        self._run_bg(label, _job, _done)
 
     # 3. 全球金融传导地图
     def _build_transmission_page(self) -> QWidget:
@@ -1014,7 +1032,13 @@ class InvestmentAgentWindow(QMainWindow):
     def _load_transmission_data(self):
         data = _read_json("config/transmission_edges.json") or _read_json("data/transmission_map.json")
         all_edges = data.get("edges") or data.get("strong_edges") or []
-        strong = [e for e in all_edges if e.get("category") != "near_zero" and not str(e.get("evidence_level", "")).startswith("E3")]
+        live_chains = []
+        if data_sources and hasattr(data_sources, "build_live_transmission_chains"):
+            try:
+                live_chains = data_sources.build_live_transmission_chains() or []
+            except Exception:
+                live_chains = []
+        strong = live_chains + [e for e in all_edges if e.get("category") != "near_zero" and not str(e.get("evidence_level", "")).startswith("E3")]
         zero = (data.get("near_zero_channels") or data.get("unsupported_edges") or []) + [
             e for e in all_edges if e.get("category") == "near_zero" or str(e.get("evidence_level", "")).startswith("E3")
         ]
@@ -1267,18 +1291,22 @@ class InvestmentAgentWindow(QMainWindow):
         form = QFormLayout(form_box)
         self.src_inputs = {}
         fields = [
-            ("HKMA_ENDPOINT", "🇭🇰 HKMA 香港金管局 (港元利率/汇率/银行流动性)", "hkma"),
-            ("BOJ_ENDPOINT", "🇯🇵 BOJ 日本央行 (日元利率/货币基础/TANKAN/汇率)", "boj"),
-            ("FED_ENDPOINT", "🇺🇸 Federal Reserve 美国美联储 (美元利率/M2/资产负债表)", "fed"),
-            ("ECB_EUROSTAT_ENDPOINT", "🇪🇺 European Central Bank 欧洲央行 (欧元利率/M3/金融市场)", "ecb"),
-            ("BIS_ENDPOINT", "🌐 BIS 国际清算银行 (全球政策利率/有效汇率/信贷占比)", "bis"),
-            ("FRED_API_KEY", "FRED API Key (可选，留空走美联储免密钥通道)", "fred"),
-            ("TUSHARE_TOKEN", "Tushare Token (可选，留空走 AkShare)", "tushare"),
-            ("AKSHARE_ENABLED", "AkShare 开关 (true/false，A股/港股/社融)", "akshare"),
+            ("HKMA_ENDPOINT", "🇭🇰 HKMA 香港金管局 (港元利率/汇率/总结余/存款/按揭)", "hkma"),
+            ("BOJ_ENDPOINT", "🇯🇵 BOJ 日本央行 (日元利率/总资产/TANKAN/GDP/CPI/就业)", "boj"),
+            ("BOJ_ESTAT_ENDPOINT", "🇯🇵 日本财务省 MOF / 统计局 (JGB 2Y/5Y/10Y/30Y 实时国债曲线)", "boj_estat"),
+            ("FED_ENDPOINT", "🇺🇸 Federal Reserve 美国美联储 (利率/M2/H.4.1/通胀/GDP/非农/地产)", "fed"),
+            ("ECB_EUROSTAT_ENDPOINT", "🇪🇺 European Central Bank 欧洲央行 (欧元利率/M3/总资产/GDP/就业)", "ecb"),
+            ("EUROSTAT_BASE_URL", "🇪🇺 Eurostat 欧盟统计局 (欧元区 HICP 同比通胀率 JSON-stat)", "eurostat"),
+            ("BIS_ENDPOINT", "🌐 BIS 国际清算银行 (政策利率/REER/信贷GDP/房价指数/偿债率)", "bis"),
+            ("IMF_BASE_URL", "🌐 IMF 国际货币基金组织 (WEO DataMapper 全球 GDP 增速预测)", "imf"),
+            ("WORLDBANK_BASE_URL", "🌐 World Bank 世界银行 (全球主要经济体宏观增长数据库)", "worldbank"),
+            ("FRED_API_KEY", "FRED API Key (可选，留空自动启用美联储免密钥公开通道)", "fred"),
+            ("TUSHARE_TOKEN", "Tushare Token (可选，留空自动由 AkShare 承接)", "tushare"),
+            ("AKSHARE_ENABLED", "AkShare 开关 (true/false，中国央行/A股/港股/社融)", "akshare"),
             ("YAHOO_PROXY", "Yahoo Finance 本地代理 (如 127.0.0.1:7890)", "yfinance"),
             ("FINNHUB_API_KEY", "Finnhub API Key (可选)", "finnhub"),
             ("ALPHAVANTAGE_API_KEY", "AlphaVantage API Key (可选)", "alphavantage"),
-            ("CUSTOM_SOURCE_URL", "自定义数据源 URL", "custom"),
+            ("CUSTOM_SOURCE_URL", "自定义数据源 URL (可选)", "custom"),
         ]
         self.src_tabs = tabs
         for key, label, test_id in fields:

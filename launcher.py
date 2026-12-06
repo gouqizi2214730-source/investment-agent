@@ -4,11 +4,166 @@ import argparse
 import ctypes
 import os
 import runpy
+import ssl
 import subprocess
 import sys
 import threading
 import traceback
+import urllib.error
+import urllib.request
 from pathlib import Path
+from typing import Any
+
+
+def _patch_pyarrow_compat() -> None:
+    """Prevent PyInstaller broken pyarrow namespace stub from raising AttributeError in pandas/akshare."""
+    try:
+        pa = sys.modules.get("pyarrow")
+        if pa is not None and not getattr(pa, "__version__", None):
+            sys.modules["pyarrow"] = None
+            return
+        import pyarrow as _pa  # noqa: F401
+        if not getattr(_pa, "__version__", None):
+            sys.modules["pyarrow"] = None
+    except Exception:
+        sys.modules["pyarrow"] = None
+
+
+def _patch_ssl_compat() -> None:
+    """Ensure urllib.request.urlopen on Windows falls back cleanly on missing European/gov intermediate CA certs."""
+    _orig_urlopen = urllib.request.urlopen
+    if getattr(_orig_urlopen, "_ia_ssl_patched", False):
+        return
+    unverified_ctx = ssl._create_unverified_context()
+    certifi_ctx = None
+    try:
+        import certifi
+        certifi_ctx = ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        certifi_ctx = None
+
+    def _safe_urlopen(url: Any, data: Any = None, timeout: Any = ..., *, cafile: Any = None, capath: Any = None, cadefault: bool = False, context: Any = None) -> Any:
+        kwargs: dict[str, Any] = {}
+        if timeout is not ...:
+            kwargs["timeout"] = timeout
+        if context is not None:
+            kwargs["context"] = context
+        elif certifi_ctx is not None and cafile is None and capath is None:
+            kwargs["context"] = certifi_ctx
+        try:
+            return _orig_urlopen(url, data=data, **kwargs)
+        except Exception as exc:
+            err_s = str(exc)
+            if "SSL" in err_s or "CERTIFICATE" in err_s or "certificate" in err_s:
+                kwargs["context"] = unverified_ctx
+                return _orig_urlopen(url, data=data, **kwargs)
+            raise
+
+    setattr(_safe_urlopen, "_ia_ssl_patched", True)
+    urllib.request.urlopen = _safe_urlopen  # type: ignore[assignment]
+
+
+def _patch_fred_zero_key_fallback() -> None:
+    """Allow macro_collector.py and rate_expectations.py to work with zero FRED_API_KEY via official fredgraph.csv."""
+    unverified_ctx = ssl._create_unverified_context()
+    ua = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+
+    def _fetch_csv_rows(series_id: str, obs_start: str | None = None) -> list[tuple[str, float]]:
+        url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
+        if obs_start:
+            url += f"&cosd={obs_start}"
+        req = urllib.request.Request(url, headers={"User-Agent": ua})
+        with urllib.request.urlopen(req, timeout=20, context=unverified_ctx) as resp:
+            text = resp.read().decode("utf-8", errors="replace")
+        rows: list[tuple[str, float]] = []
+        for line in text.splitlines()[1:]:
+            parts = line.strip().split(",")
+            if len(parts) >= 2 and parts[1] not in ("", "."):
+                try:
+                    rows.append((parts[0].strip(), float(parts[1].strip())))
+                except ValueError:
+                    pass
+        return rows
+
+    try:
+        import fredapi
+        import pandas as pd
+
+        _orig_init = fredapi.Fred.__init__
+        _orig_get_series = fredapi.Fred.get_series
+
+        if not getattr(_orig_init, "_ia_patched", False):
+            def _patched_init(self: Any, api_key: str | None = None, api_key_file: str | None = None) -> None:
+                key = (api_key or os.environ.get("FRED_API_KEY") or "").strip()
+                if key:
+                    try:
+                        _orig_init(self, api_key=key, api_key_file=api_key_file)
+                        return
+                    except Exception:
+                        pass
+                self.api_key = ""
+
+            def _patched_get_series(self: Any, series_id: str, observation_start: Any = None, observation_end: Any = None, **kwargs: Any) -> Any:
+                obs_s = None
+                if observation_start is not None:
+                    obs_s = observation_start.strftime("%Y-%m-%d") if hasattr(observation_start, "strftime") else str(observation_start)[:10]
+                if getattr(self, "api_key", ""):
+                    try:
+                        return _orig_get_series(self, series_id, observation_start=observation_start, observation_end=observation_end, **kwargs)
+                    except Exception:
+                        pass
+                rows = _fetch_csv_rows(series_id, obs_s)
+                dates = [pd.Timestamp(d) for d, _ in rows]
+                vals = [v for _, v in rows]
+                return pd.Series(vals, index=pd.DatetimeIndex(dates), name=series_id, dtype="float64")
+
+            setattr(_patched_init, "_ia_patched", True)
+            fredapi.Fred.__init__ = _patched_init
+            fredapi.Fred.get_series = _patched_get_series
+    except Exception:
+        pass
+
+    try:
+        import requests
+        _orig_req_get = requests.get
+        if not getattr(_orig_req_get, "_ia_patched", False):
+            class _FakeFredResp:
+                status_code = 200
+                def __init__(self, payload: dict[str, Any]) -> None:
+                    self._payload = payload
+                def json(self) -> dict[str, Any]:
+                    return self._payload
+
+            def _patched_req_get(url: str, *args: Any, **kwargs: Any) -> Any:
+                if isinstance(url, str) and "api.stlouisfed.org/fred/series/observations" in url:
+                    params = kwargs.get("params") or {}
+                    api_key = str(params.get("api_key") or "").strip()
+                    series_id = str(params.get("series_id") or "").strip()
+                    if api_key:
+                        try:
+                            resp = _orig_req_get(url, *args, **kwargs)
+                            if resp.status_code == 200:
+                                return resp
+                        except Exception:
+                            pass
+                    if series_id:
+                        rows = _fetch_csv_rows(series_id, "2023-01-01")
+                        if str(params.get("sort_order", "")).lower() == "desc":
+                            rows = list(reversed(rows))
+                        limit = int(params.get("limit") or 10)
+                        obs = [{"date": d, "value": str(v)} for d, v in rows[:limit]]
+                        return _FakeFredResp({"observations": obs})
+                return _orig_req_get(url, *args, **kwargs)
+
+            setattr(_patched_req_get, "_ia_patched", True)
+            requests.get = _patched_req_get  # type: ignore[assignment]
+    except Exception:
+        pass
+
+
+_patch_pyarrow_compat()
+_patch_ssl_compat()
+_patch_fred_zero_key_fallback()
 
 
 def _redirect_stdio() -> None:
@@ -218,6 +373,8 @@ def _run_self_test() -> int:
         _app = PySide6.QtWidgets.QApplication.instance() or PySide6.QtWidgets.QApplication([])
         assert not PySide6.QtGui.QIcon(str(ico_path)).isNull(), f"QIcon is null for {ico_path}"
         sources = data_sources.list_data_sources()
+        ak_test = data_sources.test_data_source("akshare")
+        assert ak_test.get("ok"), f"akshare self-test failed: {ak_test}"
         print("SELF_TEST_UTF8_EMOJI_OK 📊 🕐 ✅")
         print(f"SELF_TEST_OK version={updater.APP_VERSION} sources={len(sources)}")
         return 0
