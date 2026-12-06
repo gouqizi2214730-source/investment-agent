@@ -4,6 +4,7 @@ import argparse
 import ctypes
 import os
 import runpy
+import subprocess
 import sys
 import threading
 import traceback
@@ -143,10 +144,24 @@ def _patch_frozen_subprocess() -> None:
         return _orig_popen(*popenargs, **kwargs)
 
     subprocess.run = _patched_run
-    subprocess.Popen = _patched_popen
+    _orig_popen_init = subprocess.Popen.__init__
+
+    def _patched_popen_init(self, args: Any, *popenargs: Any, **kwargs: Any) -> None:
+        args = _rewrite_args(args)
+        if sys.platform == "win32":
+            kwargs.setdefault("creationflags", _no_win)
+        if kwargs.get("text") or kwargs.get("universal_newlines"):
+            kwargs.setdefault("encoding", "utf-8")
+            kwargs.setdefault("errors", "replace")
+        env = dict(kwargs.get("env") or os.environ)
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        kwargs["env"] = env
+        _orig_popen_init(self, args, *popenargs, **kwargs)
+
+    subprocess.Popen.__init__ = _patched_popen_init
 
 
-import subprocess
 _patch_frozen_subprocess()
 
 
