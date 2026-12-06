@@ -25,10 +25,16 @@ DEFAULT_SOURCES: dict[str, Any] = {
     "AKSHARE_SINA_ENABLED": "true",
     "AKSHARE_THS_ENABLED": "true",
     "YFINANCE_ENABLED": "true",
+    "YAHOO_PROXY": "",
+    "YF_PROXY": "",
     "HTTP_PROXY": "",
     "HTTPS_PROXY": "",
     "FINNHUB_API_KEY": "",
     "ALPHAVANTAGE_API_KEY": "",
+    "ECB_EUROSTAT_ENDPOINT": "https://data-api.ecb.europa.eu/service/data",
+    "BOJ_ENDPOINT": "https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/jgbcme.csv",
+    "HKMA_ENDPOINT": "https://api.hkma.gov.hk/public/market-data-and-statistics",
+    "CUSTOM_SOURCE_URL": "",
     "EUROSTAT_BASE_URL": "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data",
     "ECB_BASE_URL": "https://data-api.ecb.europa.eu/service/data",
     "BOJ_ESTAT_BASE_URL": "https://api.e-stat.go.jp/rest/3.0/app/json",
@@ -83,8 +89,15 @@ def _write_env_keys(updates: dict[str, str]) -> None:
 def save_data_source_config(updates: dict[str, Any]) -> dict[str, Any]:
     cfg = load_data_source_config()
     for k, v in updates.items():
-        if k in DEFAULT_SOURCES:
-            cfg[k] = v
+        cfg[k] = v
+    yproxy = str(cfg.get("YAHOO_PROXY") or cfg.get("YF_PROXY") or "").strip()
+    if yproxy and not yproxy.startswith(("http://", "https://")):
+        yproxy = f"http://{yproxy}"
+    if yproxy:
+        cfg["YAHOO_PROXY"] = yproxy
+        cfg["YF_PROXY"] = yproxy
+        cfg["HTTP_PROXY"] = yproxy
+        cfg["HTTPS_PROXY"] = yproxy
     CONFIG_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
     CONFIG_JSON_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     env_updates: dict[str, str] = {}
@@ -209,29 +222,34 @@ def get_registry_source_mapping() -> list[dict[str, Any]]:
         data = json.loads(reg_path.read_text(encoding="utf-8"))
         metrics = data.get("metrics", data) if isinstance(data, dict) else data
         rows: list[dict[str, Any]] = []
-        if isinstance(metrics, dict):
-            for mid, info in metrics.items():
-                if isinstance(info, dict):
-                    rows.append({
-                        "metric_id": mid,
-                        "name": info.get("name", mid),
-                        "economy": info.get("economy", ""),
-                        "source": info.get("source", info.get("provider", "unknown")),
-                        "frequency": info.get("frequency", ""),
-                    })
-        elif isinstance(metrics, list):
-            for info in metrics:
-                if isinstance(info, dict):
-                    rows.append({
-                        "metric_id": info.get("id", info.get("metric_id", "")),
-                        "name": info.get("name", ""),
-                        "economy": info.get("economy", ""),
-                        "source": info.get("source", info.get("provider", "unknown")),
-                        "frequency": info.get("frequency", ""),
-                    })
+        items = list(metrics.values()) if isinstance(metrics, dict) else (metrics if isinstance(metrics, list) else [])
+        for info in items:
+            if not isinstance(info, dict):
+                continue
+            mid = str(info.get("metric_id") or info.get("id") or "")
+            name = str(info.get("display_name") or info.get("name") or mid)
+            econ = str(info.get("economy") or "")
+            src = str(info.get("source") or info.get("provider") or "unknown")
+            fb = str(info.get("fallback_source") or info.get("frequency") or "本地快照回退")
+            st = str(info.get("status") or "active")
+            rows.append({
+                "id": mid,
+                "metric_id": mid,
+                "name": name,
+                "region": econ,
+                "economy": econ,
+                "primary": src,
+                "source": src,
+                "fallback": fb,
+                "frequency": str(info.get("frequency") or ""),
+                "status": st,
+            })
         return rows
     except Exception:
         return []
+
+
+get_indicator_source_map = get_registry_source_mapping
 
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
