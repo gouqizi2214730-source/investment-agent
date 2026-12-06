@@ -277,23 +277,24 @@ def run_system_doctor() -> dict[str, Any]:
 
 COLLECTOR_GROUPS: dict[str, dict[str, Any]] = {
     "all": {
-        "label": "全部采集管线",
+        "label": "全部采集管线 + 快照构建",
         "scripts": [
             "global_market_collector.py",
-            "us_macro_collector.py",
-            "eu_macro_collector.py",
             "china_market_collector.py",
-            "japan_macro_collector.py",
+            "macro_collector.py",
+            "rate_expectations.py",
+            "japan_rate_collector.py",
+            "jp_market_collector.py",
+            "ea_market_collector.py",
             "shiller_collector.py",
-            "rate_expectations_collector.py",
-            "data_assembler.py",
+            "snapshot_builder.py",
         ],
     },
-    "global": {"label": "全球市场", "scripts": ["global_market_collector.py", "data_assembler.py"]},
-    "macro": {"label": "美欧宏观 FRED/ECB", "scripts": ["us_macro_collector.py", "eu_macro_collector.py", "data_assembler.py"]},
-    "china": {"label": "中国与港股 AkShare/Tushare", "scripts": ["china_market_collector.py", "data_assembler.py"]},
-    "japan": {"label": "日本利率与市场", "scripts": ["japan_macro_collector.py", "data_assembler.py"]},
-    "valuation": {"label": "Shiller 与利率预期", "scripts": ["shiller_collector.py", "rate_expectations_collector.py", "data_assembler.py"]},
+    "global": {"label": "全球市场 (Yahoo 免密钥)", "scripts": ["global_market_collector.py", "snapshot_builder.py"]},
+    "macro": {"label": "美欧宏观 (FRED/ECB)", "scripts": ["macro_collector.py", "ea_market_collector.py", "snapshot_builder.py"]},
+    "china": {"label": "中国与港股 (AkShare/Tushare)", "scripts": ["china_market_collector.py", "snapshot_builder.py"]},
+    "japan": {"label": "日本利率与市场 (免密钥)", "scripts": ["japan_rate_collector.py", "jp_market_collector.py", "snapshot_builder.py"]},
+    "valuation": {"label": "Shiller 估值与利率预期", "scripts": ["shiller_collector.py", "rate_expectations.py", "snapshot_builder.py"]},
 }
 
 
@@ -326,7 +327,7 @@ def run_macro_update_with_progress(group: str = "all", progress_cb: Any = None) 
             progress_cb(pct_start, f"[{idx}/{total}] 正在运行 {script_path.name} ...")
         try:
             proc = subprocess.run(
-                _build_sub_cmd(f"scripts/{script_path.name}"),
+                _build_sub_cmd(f"scripts/{script_path.name}", *(["--allow-revision", "--revision-reason", "incremental_ui_update"] if script_path.name == "snapshot_builder.py" else [])),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
