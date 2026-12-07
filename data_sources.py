@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import csv
+import http.client
 import io
 import json
 import os
+import socket
 import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -66,10 +69,24 @@ CONFIG_FILE = USER_DATA_DIR / "data_sources_config.json"
 CB_CACHE_FILE = BASE_DIR / "data" / "central_banks_live.json"
 USER_CB_CACHE_FILE = USER_DATA_DIR / "central_banks_live.json"
 
-DEFAULT_UA = (
-    "Mozilla/5.0 (compatible; Google-Agent; "
-    "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+# 注意: 不得伪装为 Google 爬虫或浏览器 UA —— FRED / IMF 等站点前置的 Akamai / Cloudflare WAF
+# 会对伪装 UA 直接 403、挂起或不回包断开连接。
+# 同时 FRED (fredgraph.csv) 的 Akamai 边缘对非 curl/ 前缀 UA 会随机静默挂起超时 (见 scripts/japan_rate_collector.py)，
+# 因此主 UA 采用 "curl/8.5.0 InvestmentAgent/2.0" (保留诚实身份)，Yahoo Finance 使用自识 UA 避免 429。
+APP_UA = (
+    "InvestmentAgent/2.0 (+https://github.com/gouqizi2214730-source/investment-agent) "
+    f"Python-urllib/{sys.version_info[0]}.{sys.version_info[1]}"
 )
+DEFAULT_UA = "curl/8.5.0 InvestmentAgent/2.0"
+FALLBACK_UAS = (
+    DEFAULT_UA,
+    APP_UA,
+    f"Python-urllib/{sys.version_info[0]}.{sys.version_info[1]}",
+)
+# 国内常见本地代理客户端端口: HTTP/Mixed (Clash/Mihomo/v2rayN/Privoxy) 与 SOCKS5 (Clash/v2rayN/Shadowsocks)
+COMMON_LOCAL_HTTP_PROXY_PORTS = (7890, 7897, 7899, 10809, 10811, 8889, 8118, 20171, 33210)
+COMMON_LOCAL_SOCKS_PROXY_PORTS = (7891, 10808, 1080, 2080)
+COMMON_LOCAL_PROXY_PORTS = COMMON_LOCAL_HTTP_PROXY_PORTS + COMMON_LOCAL_SOCKS_PROXY_PORTS
 
 DEFAULT_SOURCE_CONFIG: dict[str, Any] = {
     "FRED_API_KEY": "",
@@ -79,6 +96,7 @@ DEFAULT_SOURCE_CONFIG: dict[str, Any] = {
     "YFINANCE_ENABLED": "true",
     "YF_PROXY": "",
     "YAHOO_PROXY": "",
+    "GLOBAL_PROXY": "",
     "FINNHUB_API_KEY": "",
     "ALPHAVANTAGE_API_KEY": "",
     "HKMA_ENDPOINT": "https://api.hkma.gov.hk/public/market-data-and-statistics",
@@ -141,6 +159,8 @@ def load_data_source_config() -> dict[str, Any]:
         cfg["EUROSTAT_BASE_URL"] = DEFAULT_SOURCE_CONFIG["EUROSTAT_BASE_URL"]
     if "api.e-stat.go.jp" in str(cfg.get("BOJ_ESTAT_ENDPOINT", "")):
         cfg["BOJ_ESTAT_ENDPOINT"] = DEFAULT_SOURCE_CONFIG["BOJ_ESTAT_ENDPOINT"]
+    if cfg.get("GLOBAL_PROXY") and not cfg.get("YF_PROXY") and not cfg.get("YAHOO_PROXY"):
+        cfg["YF_PROXY"] = cfg["GLOBAL_PROXY"]
     if cfg.get("YAHOO_PROXY") and not cfg.get("YF_PROXY"):
         cfg["YF_PROXY"] = cfg["YAHOO_PROXY"]
     elif cfg.get("YF_PROXY") and not cfg.get("YAHOO_PROXY"):
@@ -156,8 +176,13 @@ def save_data_source_config(new_cfg: dict[str, Any]) -> dict[str, Any]:
     cfg.update(new_cfg)
     if cfg.get("YAHOO_PROXY"):
         cfg["YF_PROXY"] = cfg["YAHOO_PROXY"]
+    elif cfg.get("GLOBAL_PROXY"):
+        cfg["YF_PROXY"] = cfg["GLOBAL_PROXY"]
+    elif ("YAHOO_PROXY" in new_cfg or "GLOBAL_PROXY" in new_cfg) and not new_cfg.get("YF_PROXY"):
+        cfg["YF_PROXY"] = ""
     if cfg.get("CUSTOM_SOURCE_URL"):
         cfg["CUSTOM_DATA_ENDPOINT"] = cfg["CUSTOM_SOURCE_URL"]
+    _reset_network_routes()
     USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
     CONFIG_FILE.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
     env_lines = [f"{k}={v}" for k, v in cfg.items() if isinstance(v, (str, int, float)) and str(v) != ""]
@@ -172,39 +197,526 @@ def save_data_source_config(new_cfg: dict[str, Any]) -> dict[str, Any]:
     return cfg
 
 
+# ---------------------------------------------------------------------------
+# 1b. 网络线路层: 配置代理 / 系统代理 / SOCKS5 / 直连 / 本地代理端口 自动探测与按主机记忆
+# ---------------------------------------------------------------------------
+# 背景: 用户侧所有境外源统一报 "<urlopen error Remote end closed connection without response>"，
+# 典型成因有四类:
+#   (1) 伪装 Google 爬虫/浏览器 UA 被 FRED / IMF 前置 WAF 直接 403 或不回包断开;
+#   (2) Windows 注册表系统代理配置了 SOCKS 端口 (如 v2rayN/Clash 的 socks=127.0.0.1:10808)，
+#       Python urllib.request.getproxies_registry() 会将其改写为 socks4://，但 ProxyHandler 仍发
+#       HTTP CONNECT，SOCKS 服务端立即断开导致 RemoteDisconnected;
+#   (3) 系统代理 / HTTP(S)_PROXY 指向失效节点、或误写为 https://127.0.0.1:端口;
+#   (4) 境外站点需要代理才能访问，而原先采集层未读取全局代理/本地代理端口，且并发过猛触发限流。
+# 本层实现: 纯标准库 SOCKS5/SOCKS4a + HTTP 代理 + 直连多线路自动回退、按主机记忆线路与并发限流。
+_ROUTE_LOCK = threading.Lock()
+_HOST_LOCKS: dict[str, threading.Lock] = {}
+_HOST_SEMAPHORES: dict[str, threading.Semaphore] = {}
+_HOST_MAX_CONCURRENCY = 4
+_HOST_ROUTE: dict[str, str] = {}
+_HOST_FAIL: dict[str, tuple[float, str]] = {}
+_HOST_FAIL_TTL = 20.0
+_PREFERRED_ROUTE: str = ""
+_LOCAL_PROXY_CACHE: tuple[float, list[str]] | None = None
+_OPENER_CACHE: dict[tuple[Any, ...], urllib.request.OpenerDirector] = {}
+_RETRY_UA_CODES = (403, 429, 503)
+
+
+class _ConnError(Exception):
+    """连接层失败 (未收到 HTTP 响应)，应重试或切换线路。"""
+
+
+def _reset_network_routes() -> None:
+    global _LOCAL_PROXY_CACHE, _PREFERRED_ROUTE
+    with _ROUTE_LOCK:
+        _HOST_ROUTE.clear()
+        _HOST_FAIL.clear()
+        _PREFERRED_ROUTE = ""
+        _LOCAL_PROXY_CACHE = None
+
+
+def _get_host_semaphore(host: str) -> threading.Semaphore:
+    key = host.lower()
+    with _ROUTE_LOCK:
+        sem = _HOST_SEMAPHORES.get(key)
+        if sem is None:
+            sem = threading.Semaphore(_HOST_MAX_CONCURRENCY)
+            _HOST_SEMAPHORES[key] = sem
+        return sem
+
+
+def _is_loopback_host(hostname: str | None) -> bool:
+    return (hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+
+
+def _normalize_proxy(value: Any) -> str:
+    p = str(value or "").strip()
+    if not p:
+        return ""
+    if "://" not in p:
+        p = "http://" + p
+    p = p.rstrip("/")
+    parsed = urllib.parse.urlsplit(p)
+    # 本机代理客户端 (Clash/v2rayN/Privoxy) 本地监听为明文 HTTP CONNECT，而非 TLS-to-proxy
+    if parsed.scheme.lower() == "https" and _is_loopback_host(parsed.hostname):
+        p = "http://" + p[len("https://"):]
+    return p
+
+
+def _system_proxies() -> dict[str, str]:
+    """读取 urllib 默认代理: HTTP(S)_PROXY/ALL_PROXY 环境变量，Windows 下还包括注册表系统代理。"""
+    try:
+        raw = urllib.request.getproxies()
+    except Exception:
+        return {}
+    out: dict[str, str] = {}
+    for k in ("http", "https", "socks", "all"):
+        v = str(raw.get(k) or "").strip()
+        if v:
+            out[k] = v
+    return out
+
+
+def _detect_local_proxies() -> list[str]:
+    """探测本机常见代理客户端端口 (仅 TCP 握手，不发包；区分 HTTP/Mixed 与 SOCKS5 端口)。"""
+    global _LOCAL_PROXY_CACHE
+    now = time.time()
+    with _ROUTE_LOCK:
+        if _LOCAL_PROXY_CACHE and now - _LOCAL_PROXY_CACHE[0] < 120:
+            return list(_LOCAL_PROXY_CACHE[1])
+
+    found: list[str] = []
+    for port in COMMON_LOCAL_HTTP_PROXY_PORTS:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                found.append(f"http://127.0.0.1:{port}")
+        except OSError:
+            continue
+    for port in COMMON_LOCAL_SOCKS_PROXY_PORTS:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                found.append(f"socks5h://127.0.0.1:{port}")
+        except OSError:
+            continue
+    with _ROUTE_LOCK:
+        _LOCAL_PROXY_CACHE = (now, found)
+    return found
+
+
+def _candidate_routes(apply_preferred: bool = True) -> list[tuple[str, dict[str, str]]]:
+    """按优先级返回 [(线路名, proxies_dict)]；{} 表示显式直连 (绕过系统代理)。"""
+    routes: list[tuple[str, dict[str, str]]] = []
+    deferred_socks_alts: list[tuple[str, dict[str, str]]] = []
+    seen: set[tuple[tuple[str, str], ...]] = set()
+
+    def _push(target: list[tuple[str, dict[str, str]]], label: str, proxies: dict[str, str]) -> None:
+        key = tuple(sorted(proxies.items()))
+        if key in seen:
+            return
+        seen.add(key)
+        target.append((label, proxies))
+
+    def _add_proxy(base_label: str, raw_url: str, add_loopback_socks_alt: bool = False) -> None:
+        p = _normalize_proxy(raw_url)
+        if not p:
+            return
+        parsed = urllib.parse.urlsplit(p)
+        scheme = parsed.scheme.lower()
+        netloc = parsed.netloc
+        if not netloc:
+            return
+        if scheme in ("socks", "socks4", "socks4a"):
+            # Windows getproxies_registry() 会把 socks=127.0.0.1:端口 标成 socks4://，
+            # 但现代代理客户端普遍跑 SOCKS5，因此先试 socks5h:// 再试 socks4a://
+            s5 = f"socks5h://{netloc}"
+            s4 = f"socks4a://{netloc}"
+            _push(routes, f"{base_label}(SOCKS5) {s5}", {"http": s5, "https": s5})
+            _push(routes, f"{base_label}(SOCKS4a) {s4}", {"http": s4, "https": s4})
+        elif scheme in ("socks5", "socks5h"):
+            s5 = f"socks5h://{netloc}"
+            _push(routes, f"{base_label} {s5}", {"http": s5, "https": s5})
+        else:
+            _push(routes, f"{base_label} {p}", {"http": p, "https": p})
+            if add_loopback_socks_alt and _is_loopback_host(parsed.hostname):
+                s5 = f"socks5h://{netloc}"
+                deferred_socks_alts.append((f"{base_label}(SOCKS5回退) {s5}", {"http": s5, "https": s5}))
+
+    # 1) 用户显式配置的全局代理
+    global_proxy = os.environ.get("GLOBAL_PROXY", "")
+    if global_proxy.strip():
+        _add_proxy("全局代理", global_proxy, add_loopback_socks_alt=True)
+
+    # 2) 系统代理 (环境变量 / Windows 注册表)
+    sys_px = _system_proxies()
+    primary_sys = sys_px.get("https") or sys_px.get("http") or ""
+    if primary_sys:
+        _add_proxy("系统代理", primary_sys, add_loopback_socks_alt=True)
+    for extra_key in ("socks", "all"):
+        if sys_px.get(extra_key):
+            _add_proxy("系统代理", sys_px[extra_key], add_loopback_socks_alt=False)
+
+    # 3) 用户在表单/环境变量中填写的 YF_PROXY / YAHOO_PROXY
+    for k in ("YF_PROXY", "YAHOO_PROXY"):
+        val = os.environ.get(k, "")
+        if val.strip():
+            _add_proxy("已配置代理", val, add_loopback_socks_alt=True)
+
+    # 4) 若上述本地 HTTP 代理端口实际为 SOCKS5 (常见于 Windows 未写 socks= 前缀)，先于直连尝试 SOCKS5
+    for label, px in deferred_socks_alts:
+        _push(routes, label, px)
+
+    # 5) 显式直连 (绕过失效系统代理)
+    _push(routes, "直连", {})
+
+    # 6) 自动探测到的本机代理端口
+    for p in _detect_local_proxies():
+        _add_proxy("本地代理", p, add_loopback_socks_alt=False)
+
+    if apply_preferred:
+        with _ROUTE_LOCK:
+            pref = _PREFERRED_ROUTE
+        if pref:
+            for idx, (lbl, _) in enumerate(routes):
+                if lbl == pref and idx > 0:
+                    routes.insert(0, routes.pop(idx))
+                    break
+    return routes
+
+
+def _get_opener(proxies: dict[str, str], verified: bool) -> urllib.request.OpenerDirector:
+    key = (tuple(sorted(proxies.items())), verified)
+    with _ROUTE_LOCK:
+        op = _OPENER_CACHE.get(key)
+        if op is None:
+            ctx = _SSL_VERIFIED_CTX if verified else _SSL_UNVERIFIED_CTX
+            op = urllib.request.build_opener(
+                urllib.request.ProxyHandler(proxies),
+                urllib.request.HTTPSHandler(context=ctx),
+            )
+            _OPENER_CACHE[key] = op
+    return op
+
+
+def _decode_body(raw: bytes) -> str:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("shift_jis", errors="replace")
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("SOCKS proxy closed connection without response")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _socks5_connect(
+    proxy_host: str,
+    proxy_port: int,
+    target_host: str,
+    target_port: int,
+    timeout: float,
+    username: str | None = None,
+    password: str | None = None,
+) -> socket.socket:
+    """纯标准库 RFC 1928 SOCKS5 连接 (ATYP=DOMAINNAME 远程解析，免 PySocks 依赖)。"""
+    sock = socket.create_connection((proxy_host, proxy_port), timeout=timeout)
+    try:
+        sock.settimeout(timeout)
+        methods = b"\x00\x02" if username is not None else b"\x00"
+        sock.sendall(b"\x05" + bytes([len(methods)]) + methods)
+        ver, method = _recv_exact(sock, 2)
+        if ver != 5 or method == 0xFF:
+            raise ConnectionError(f"SOCKS5 handshake rejected (ver={ver}, method={method})")
+        if method == 0x02:
+            u = (username or "").encode("utf-8")
+            p = (password or "").encode("utf-8")
+            sock.sendall(b"\x01" + bytes([len(u)]) + u + bytes([len(p)]) + p)
+            aver, astatus = _recv_exact(sock, 2)
+            if aver != 1 or astatus != 0:
+                raise ConnectionError("SOCKS5 authentication failed")
+        host_bytes = target_host.encode("idna")
+        if len(host_bytes) > 255:
+            raise ConnectionError("Target host name too long for SOCKS5")
+        sock.sendall(b"\x05\x01\x00\x03" + bytes([len(host_bytes)]) + host_bytes + struct.pack("!H", target_port))
+        rver, rep, _rsv, atyp = _recv_exact(sock, 4)
+        if rver != 5 or rep != 0:
+            raise ConnectionError(f"SOCKS5 connect failed (reply={rep})")
+        if atyp == 1:
+            _recv_exact(sock, 6)
+        elif atyp == 3:
+            alen = _recv_exact(sock, 1)[0]
+            _recv_exact(sock, alen + 2)
+        elif atyp == 4:
+            _recv_exact(sock, 18)
+        else:
+            raise ConnectionError(f"SOCKS5 unknown ATYP={atyp}")
+        return sock
+    except Exception:
+        try:
+            sock.close()
+        except Exception:
+            pass
+        raise
+
+
+def _socks4a_connect(
+    proxy_host: str, proxy_port: int, target_host: str, target_port: int, timeout: float
+) -> socket.socket:
+    """纯标准库 SOCKS4a 连接 (远程域名解析)。"""
+    sock = socket.create_connection((proxy_host, proxy_port), timeout=timeout)
+    try:
+        sock.settimeout(timeout)
+        req = (
+            b"\x04\x01"
+            + struct.pack("!H", target_port)
+            + b"\x00\x00\x00\x01\x00"
+            + target_host.encode("idna")
+            + b"\x00"
+        )
+        sock.sendall(req)
+        resp = _recv_exact(sock, 8)
+        if resp[1] != 0x5A:
+            raise ConnectionError(f"SOCKS4a connect failed (code={resp[1]})")
+        return sock
+    except Exception:
+        try:
+            sock.close()
+        except Exception:
+            pass
+        raise
+
+
+def _fetch_via_socks(url: str, headers: dict[str, str], timeout: float, proxy_url: str) -> tuple[int, str]:
+    """经由纯标准库 SOCKS5 / SOCKS4a 代理完成 HTTP(S) GET (含重定向与 SSL 回退)。"""
+    pp = urllib.parse.urlsplit(proxy_url)
+    proxy_host = pp.hostname
+    proxy_port = pp.port or 1080
+    if not proxy_host:
+        raise _ConnError(f"Invalid SOCKS proxy URL: {proxy_url}")
+    proxy_scheme = pp.scheme.lower()
+    username = urllib.parse.unquote(pp.username) if pp.username is not None else None
+    password = urllib.parse.unquote(pp.password) if pp.password is not None else None
+
+    cur_url = url
+    for _redirect in range(6):
+        tp = urllib.parse.urlsplit(cur_url)
+        target_scheme = tp.scheme.lower()
+        target_host = tp.hostname
+        if not target_host or target_scheme not in ("http", "https"):
+            raise _ConnError(f"Unsupported URL for SOCKS proxy: {cur_url}")
+        default_port = 443 if target_scheme == "https" else 80
+        target_port = tp.port or default_port
+        path = tp.path or "/"
+        if tp.query:
+            path = f"{path}?{tp.query}"
+        host_hdr = target_host if target_port == default_port else f"{target_host}:{target_port}"
+        req_hdrs = {k: v for k, v in headers.items() if k.lower() != "host"}
+        req_hdrs["Host"] = host_hdr
+        req_hdrs.setdefault("Connection", "close")
+
+        status = 0
+        reason = ""
+        resp_headers: Any = None
+        raw = b""
+        last_exc: Exception | None = None
+        for verified in (True, False):
+            sock: socket.socket | None = None
+            try:
+                if proxy_scheme.startswith("socks4"):
+                    sock = _socks4a_connect(proxy_host, proxy_port, target_host, target_port, timeout)
+                else:
+                    sock = _socks5_connect(
+                        proxy_host, proxy_port, target_host, target_port, timeout, username, password
+                    )
+                if target_scheme == "https":
+                    ctx = _SSL_VERIFIED_CTX if verified else _SSL_UNVERIFIED_CTX
+                    sock = ctx.wrap_socket(sock, server_hostname=target_host)
+                conn = http.client.HTTPConnection(target_host, target_port, timeout=timeout)
+                conn.sock = sock
+                try:
+                    conn.request("GET", path, headers=req_hdrs)
+                    resp = conn.getresponse()
+                    status = resp.status
+                    reason = resp.reason or ""
+                    resp_headers = resp.headers
+                    raw = resp.read()
+                finally:
+                    conn.close()
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+                msg = str(exc)
+                if target_scheme == "https" and verified and ("SSL" in msg or "CERTIFICATE" in msg or "certificate" in msg):
+                    continue
+                break
+        if last_exc is not None:
+            raise _ConnError(str(last_exc)) from last_exc
+        if status in (301, 302, 303, 307, 308) and resp_headers is not None:
+            loc = resp_headers.get("Location")
+            if loc:
+                cur_url = urllib.parse.urljoin(cur_url, loc)
+                continue
+        if status >= 400:
+            raise urllib.error.HTTPError(cur_url, status, reason, resp_headers, None)
+        return status, _decode_body(raw)
+    raise _ConnError("Too many redirects")
+
+
+def _fetch_once(url: str, headers: dict[str, str], timeout: float, proxies: dict[str, str]) -> tuple[int, str]:
+    """单次请求。返回 (status, body)；HTTP 错误抛 HTTPError；连接层错误抛 _ConnError。"""
+    proxy_url = proxies.get("https") or proxies.get("http") or ""
+    if proxy_url.lower().startswith("socks"):
+        return _fetch_via_socks(url, headers, timeout, proxy_url)
+
+    last_exc: Exception | None = None
+    for verified in (True, False):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with _get_opener(proxies, verified).open(req, timeout=timeout) as resp:
+                return resp.status, _decode_body(resp.read())
+        except urllib.error.HTTPError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            msg = str(exc)
+            if verified and ("SSL" in msg or "CERTIFICATE" in msg or "certificate" in msg):
+                continue
+            break
+    raise _ConnError(str(last_exc) if last_exc else "Request failed")
+
+
+def _try_route(
+    url: str, base_headers: dict[str, str], timeout: float, proxies: dict[str, str], rotate_ua: bool
+) -> tuple[str, int, str]:
+    """在指定线路上请求，WAF 类 403/429/503 时轮换 UA。返回 (kind, status, body_or_err)，kind∈ok/http/conn。"""
+    uas = FALLBACK_UAS if rotate_ua else (base_headers.get("User-Agent", DEFAULT_UA),)
+    last: tuple[str, int, str] = ("conn", 0, "Request failed")
+    for i, ua in enumerate(uas):
+        hdrs = dict(base_headers, **{"User-Agent": ua})
+        try:
+            status, body = _fetch_once(url, hdrs, timeout, proxies)
+            return "ok", status, body
+        except urllib.error.HTTPError as exc:
+            last = ("http", exc.code, f"HTTP {exc.code}: {exc.reason}")
+            if exc.code not in _RETRY_UA_CODES:
+                return last
+            if exc.code == 429 and i + 1 < len(uas):
+                time.sleep(0.5)
+        except _ConnError as exc:
+            return "conn", 0, str(exc)
+    return last
+
+
 def _http_get_text(url: str, timeout: float = 15.0, headers: dict[str, str] | None = None) -> tuple[bool, int, str, int]:
     t0 = time.perf_counter()
     req_headers = {
         "User-Agent": DEFAULT_UA,
         "Accept": "application/json, text/csv, text/plain, */*",
+        "Connection": "close",
     }
+    rotate_ua = not (headers and "User-Agent" in headers)
     if headers:
         req_headers.update(headers)
-    last_err = "Request failed"
-    for attempt in range(2):
-        for ctx in (_SSL_VERIFIED_CTX, _SSL_UNVERIFIED_CTX):
-            try:
-                req = urllib.request.Request(url, headers=req_headers)
-                with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-                    ms = int((time.perf_counter() - t0) * 1000)
-                    raw = resp.read()
-                    try:
-                        body = raw.decode("utf-8")
-                    except UnicodeDecodeError:
-                        body = raw.decode("shift_jis", errors="replace")
-                    return True, resp.status, body, ms
-            except urllib.error.HTTPError as exc:
-                ms = int((time.perf_counter() - t0) * 1000)
-                return False, exc.code, f"HTTP {exc.code}: {exc.reason}", ms
-            except Exception as exc:
-                last_err = str(exc)
-                if ctx is _SSL_VERIFIED_CTX and ("SSL" in last_err or "CERTIFICATE" in last_err or "certificate" in last_err):
-                    continue
-                break
-        if attempt == 0:
-            time.sleep(0.3)
-    ms = int((time.perf_counter() - t0) * 1000)
-    return False, 0, last_err, ms
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    sem = _get_host_semaphore(host)
+
+    def _elapsed() -> int:
+        return int((time.perf_counter() - t0) * 1000)
+
+    def _finish(kind: str, status: int, body: str) -> tuple[bool, int, str, int]:
+        return kind == "ok", status, body, _elapsed()
+
+    def _call_route(proxies: dict[str, str], req_timeout: float) -> tuple[str, int, str]:
+        with sem:
+            return _try_route(url, req_headers, req_timeout, proxies, rotate_ua)
+
+    with _ROUTE_LOCK:
+        fail = _HOST_FAIL.get(host)
+        known = _HOST_ROUTE.get(host)
+    if fail and time.time() - fail[0] < _HOST_FAIL_TTL:
+        return False, 0, fail[1], _elapsed()
+
+    routes = _candidate_routes()
+    route_map = dict(routes)
+    tried: set[str] = set()
+    known_err = ""
+    was_proven = False
+
+    # 1) 已知可用线路: 并发受每主机信号量节流，单次偶发超时/断连先在本线路重试 1 次
+    if known and known in route_map:
+        was_proven = True
+        kind, status, body = _call_route(route_map[known], timeout)
+        if kind == "conn":
+            time.sleep(0.35)
+            kind, status, body = _call_route(route_map[known], timeout)
+        if kind != "conn":
+            return _finish(kind, status, body)
+        known_err = body
+        tried.add(known)
+        # 若没有其他备选线路，直接返回本次真实报错，不得把已验证可达的主机拉黑
+        if not any(lbl != known for lbl, _ in routes):
+            return False, 0, f"{known_err} [线路: {known}]", _elapsed()
+
+    # 2) 线路探测 / 故障切换: 同主机仅单线程探测，其余线程等待后复用已发现线路
+    with _ROUTE_LOCK:
+        hlock = _HOST_LOCKS.setdefault(host, threading.Lock())
+    with hlock:
+        with _ROUTE_LOCK:
+            fail = _HOST_FAIL.get(host)
+            cur_known = _HOST_ROUTE.get(host)
+        if fail and time.time() - fail[0] < _HOST_FAIL_TTL:
+            return False, 0, fail[1], _elapsed()
+        if cur_known and cur_known not in tried and cur_known in route_map:
+            # 等待锁期间已有其他线程探出可用线路，释放锁后走常规路径
+            chosen_after_wait = cur_known
+        else:
+            chosen_after_wait = ""
+
+        if not chosen_after_wait:
+            ordered = [lbl for lbl, _ in routes if lbl not in tried]
+            attempts: list[str] = []
+            last_err = known_err or "Request failed"
+            single_route = len(routes) == 1
+            for idx, label in enumerate(ordered):
+                per_timeout = timeout if (single_route or idx == len(ordered) - 1) else min(timeout, 8.0)
+                kind, status, body = _call_route(route_map[label], per_timeout)
+                if kind == "conn" and single_route:
+                    time.sleep(0.35)
+                    kind, status, body = _call_route(route_map[label], per_timeout)
+                if kind != "conn":
+                    with _ROUTE_LOCK:
+                        _HOST_ROUTE[host] = label
+                        _HOST_FAIL.pop(host, None)
+                    return _finish(kind, status, body)
+                last_err = body
+                attempts.append(label)
+            tried_list = ([known] if known and known in tried else []) + attempts
+            tried_desc = " → ".join(dict.fromkeys(tried_list))
+            err = f"{last_err} [已尝试线路: {tried_desc or '无'}]"
+            if not was_proven:
+                with _ROUTE_LOCK:
+                    _HOST_FAIL[host] = (time.time(), err)
+            return False, 0, err, _elapsed()
+
+    # 等待锁期间已有其他线程探出可用线路
+    kind, status, body = _call_route(route_map[chosen_after_wait], timeout)
+    if kind == "conn":
+        time.sleep(0.35)
+        kind, status, body = _call_route(route_map[chosen_after_wait], timeout)
+    if kind != "conn":
+        return _finish(kind, status, body)
+    return False, 0, f"{body} [线路: {chosen_after_wait}]", _elapsed()
 
 
 def _probe_http(url: str, timeout: float = 12.0, headers: dict[str, str] | None = None) -> tuple[bool, int, str]:
@@ -212,6 +724,83 @@ def _probe_http(url: str, timeout: float = 12.0, headers: dict[str, str] | None 
     if ok:
         return True, code, f"OK ({code}, {ms}ms)"
     return False, code, text_or_err
+
+
+def _compact_errors(errors: list[str], limit: int = 4) -> str:
+    """把 "序列ID: 错误" 列表按相同错误归并，避免几十条重复的 urlopen error 刷屏。"""
+    groups: dict[str, list[str]] = {}
+    for e in errors:
+        name, sep, msg = str(e).partition(": ")
+        if not sep:
+            name, msg = "", str(e)
+        groups.setdefault(msg, []).append(name)
+    parts: list[str] = []
+    for msg, names in groups.items():
+        names = [n for n in names if n]
+        if len(names) > limit:
+            label = f"{', '.join(names[:limit])} 等 {len(names)} 项"
+        else:
+            label = ", ".join(names)
+        parts.append(f"{label}: {msg}" if label else msg)
+    return "; ".join(parts)
+
+
+def route_for_host(host: str) -> str:
+    with _ROUTE_LOCK:
+        return _HOST_ROUTE.get(host.lower(), "")
+
+
+def _active_proxy_for_subprocesses() -> tuple[str | None, bool]:
+    """返回 (发现的可用代理URL或None, 是否需要绕过失效系统代理)。"""
+    with _ROUTE_LOCK:
+        pref = _PREFERRED_ROUTE or _HOST_ROUTE.get("fred.stlouisfed.org", "")
+    if not pref:
+        return None, False
+    if pref == "直连":
+        return None, bool(_system_proxies())
+    parts = pref.split(" ", 1)
+    if len(parts) == 2 and "://" in parts[1]:
+        return parts[1].strip(), False
+    return None, False
+
+
+def diagnose_network(timeout: float = 7.0) -> dict[str, Any]:
+    """逐条线路探测境外数据源 (FRED 公开 CSV) 可达性，记忆全局优先线路并给出修复建议。"""
+    global _PREFERRED_ROUTE
+    load_data_source_config()
+    probe_url = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DFF&cosd=" + (
+        datetime.now().replace(day=1).strftime("%Y-%m-%d")
+    )
+    routes = _candidate_routes(apply_preferred=False)
+    hdrs = {"User-Agent": DEFAULT_UA, "Accept": "text/csv, */*", "Connection": "close"}
+
+    def _probe(route: tuple[str, dict[str, str]]) -> tuple[str, str, int, str]:
+        label, proxies = route
+        t = time.perf_counter()
+        kind, status, body = _try_route(probe_url, hdrs, timeout, proxies, True)
+        return label, kind, int((time.perf_counter() - t) * 1000), (f"HTTP {status}" if kind != "conn" else body)
+
+    results: list[tuple[str, str, int, str]] = []
+    with ThreadPoolExecutor(max_workers=max(1, len(routes))) as pool:
+        for res in pool.map(_probe, routes):
+            results.append(res)
+    good = [r for r in results if r[1] == "ok"]
+    parts = [f"{'✔' if k == 'ok' else '✖'} {lbl} ({ms}ms{'' if k == 'ok' else ', ' + info})" for lbl, k, ms, info in results]
+    if good:
+        best = good[0][0]
+        host = "fred.stlouisfed.org"
+        with _ROUTE_LOCK:
+            _PREFERRED_ROUTE = best
+            _HOST_ROUTE[host] = best
+            _HOST_FAIL.pop(host, None)
+        msg = f"OK — 境外数据源可用线路: {best} | " + " ; ".join(parts)
+        return {"id": "network", "ok": True, "status": 200, "message": msg, "routes": results}
+    hint = (
+        "所有线路均无法访问境外数据源。请确认代理客户端 (Clash/v2rayN 等) 已启动且节点可用，"
+        "并在『全局网络代理』中填写其 HTTP 端口 (如 http://127.0.0.1:7890；SOCKS 端口请写 socks5://127.0.0.1:10808)，"
+        "或关闭失效的系统代理后重试。"
+    )
+    return {"id": "network", "ok": False, "status": 0, "message": " ; ".join(parts) + " | " + hint, "routes": results}
 
 
 def _parse_fred_csv(csv_text: str, max_points: int = 120) -> list[tuple[str, float]]:
@@ -297,16 +886,31 @@ def _fetch_fred_batch(
 # 2. Five Central Banks & Global Institutions Full-Dimension Collectors
 # ---------------------------------------------------------------------------
 
-def fetch_hkma_all(timeout: float = 14.0) -> dict[str, Any]:
+def fetch_hkma_all(timeout: float = 16.0) -> dict[str, Any]:
     """HKMA 香港金管局全量数据: 港元利率、汇率、货币基础、银行同业流动性、外汇基金票据及债券、客户存款、按揭信贷"""
     t0 = time.perf_counter()
     base = "https://api.hkma.gov.hk/public/market-data-and-statistics"
     metrics: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
 
+    hkma_tasks = [
+        ("hibor", f"{base}/monthly-statistical-bulletin/er-ir/hk-interbank-ir-daily?segment=hibor.fixing&pagesize=35"),
+        ("fx", f"{base}/monthly-statistical-bulletin/er-ir/er-eeri-daily?pagesize=35"),
+        ("mb", f"{base}/daily-monetary-statistics/daily-figures-monetary-base?pagesize=35"),
+        ("liq", f"{base}/daily-monetary-statistics/daily-figures-interbank-liquidity?pagesize=30"),
+        ("dep", f"{base}/monthly-statistical-bulletin/banking/customer-deposits-by-type-hkd-fc?pagesize=24"),
+        ("mtg", f"{base}/monthly-statistical-bulletin/banking/residential-mortgage-survey?pagesize=24"),
+    ]
+    fetched: dict[str, tuple[bool, str]] = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        fmap = {pool.submit(_http_get_text, u, timeout): k for k, u in hkma_tasks}
+        for f in as_completed(fmap):
+            k = fmap[f]
+            ok, _, body, _ = f.result()
+            fetched[k] = (ok, body)
+
     # (A) 港元同业拆息 HIBOR 定盘 (隔夜 / 1周 / 1个月 / 3个月 / 6个月 / 12个月)
-    url_hibor = f"{base}/monthly-statistical-bulletin/er-ir/hk-interbank-ir-daily?segment=hibor.fixing&pagesize=35"
-    ok1, _, body1, _ = _http_get_text(url_hibor, timeout=timeout)
+    ok1, body1 = fetched.get("hibor", (False, ""))
     if ok1:
         try:
             records = json.loads(body1).get("result", {}).get("records", [])
@@ -328,8 +932,7 @@ def fetch_hkma_all(timeout: float = 14.0) -> dict[str, Any]:
         errors.append(f"HIBOR HTTP: {body1}")
 
     # (B) 港元汇率 (USD/HKD, CNY/HKD) 与有效汇率指数 (EERI)
-    url_fx = f"{base}/monthly-statistical-bulletin/er-ir/er-eeri-daily?pagesize=35"
-    ok2, _, body2, _ = _http_get_text(url_fx, timeout=timeout)
+    ok2, body2 = fetched.get("fx", (False, ""))
     if ok2:
         try:
             records = json.loads(body2).get("result", {}).get("records", [])
@@ -348,8 +951,7 @@ def fetch_hkma_all(timeout: float = 14.0) -> dict[str, Any]:
         errors.append(f"HKD FX HTTP: {body2}")
 
     # (C) 货币基础每日统计 (总结余、货币基础总额、未偿还外汇基金票据及债券、负债证明书)
-    url_mb = f"{base}/daily-monetary-statistics/daily-figures-monetary-base?pagesize=35"
-    ok3, _, body3, _ = _http_get_text(url_mb, timeout=timeout)
+    ok3, body3 = fetched.get("mb", (False, ""))
     if ok3:
         try:
             records = json.loads(body3).get("result", {}).get("records", [])
@@ -369,8 +971,7 @@ def fetch_hkma_all(timeout: float = 14.0) -> dict[str, Any]:
         errors.append(f"Monetary base HTTP: {body3}")
 
     # (D) 银行同业流动性每日指标 (贴现窗基本利率、日间总结余流动性峰值)
-    url_liq = f"{base}/daily-monetary-statistics/daily-figures-interbank-liquidity?pagesize=30"
-    ok4, _, body4, _ = _http_get_text(url_liq, timeout=timeout)
+    ok4, body4 = fetched.get("liq", (False, ""))
     if ok4:
         try:
             records = json.loads(body4).get("result", {}).get("records", [])
@@ -384,10 +985,11 @@ def fetch_hkma_all(timeout: float = 14.0) -> dict[str, Any]:
                     metrics[mid] = _make_metric_entry(mid, "HK", "HKMA 香港金管局", cat, label, unit, pts)
         except Exception as exc:
             errors.append(f"Interbank liq parse: {exc}")
+    else:
+        errors.append(f"Interbank liq HTTP: {body4}")
 
     # (E) 银行体系客户存款统计 (总存款、港元存款、外币存款)
-    url_dep = f"{base}/monthly-statistical-bulletin/banking/customer-deposits-by-type-hkd-fc?pagesize=24"
-    ok5, _, body5, _ = _http_get_text(url_dep, timeout=timeout)
+    ok5, body5 = fetched.get("dep", (False, ""))
     if ok5:
         try:
             records = json.loads(body5).get("result", {}).get("records", [])
@@ -402,10 +1004,11 @@ def fetch_hkma_all(timeout: float = 14.0) -> dict[str, Any]:
                     metrics[mid] = _make_metric_entry(mid, "HK", "HKMA 香港金管局", "银行存款与信贷", label, "百万港元", pts)
         except Exception as exc:
             errors.append(f"Deposits parse: {exc}")
+    else:
+        errors.append(f"Deposits HTTP: {body5}")
 
     # (F) 住宅按揭贷款每月统计 (未偿还按揭总额、新批出按揭额、按揭拖欠比率)
-    url_mtg = f"{base}/monthly-statistical-bulletin/banking/residential-mortgage-survey?pagesize=24"
-    ok6, _, body6, _ = _http_get_text(url_mtg, timeout=timeout)
+    ok6, body6 = fetched.get("mtg", (False, ""))
     if ok6:
         try:
             records = json.loads(body6).get("result", {}).get("records", [])
@@ -426,6 +1029,8 @@ def fetch_hkma_all(timeout: float = 14.0) -> dict[str, Any]:
                     metrics[mid] = _make_metric_entry(mid, "HK", "HKMA 香港金管局", "银行存款与信贷", label, unit, pts)
         except Exception as exc:
             errors.append(f"Mortgage parse: {exc}")
+    else:
+        errors.append(f"Mortgage HTTP: {body6}")
 
     ms = int((time.perf_counter() - t0) * 1000)
     return {"id": "hkma", "name": "HKMA 香港金管局", "ok": len(metrics) > 0, "latency_ms": ms, "metrics": metrics, "errors": errors}
@@ -824,6 +1429,25 @@ def fetch_all_central_banks(force: bool = False) -> dict[str, Any]:
             except Exception as exc:
                 banks_out[bid] = {"id": bid, "ok": False, "errors": [str(exc)], "metrics": []}
 
+    # 实时拉取失败时不得用空结果覆盖已有的有效缓存: 失败机构/缺失指标沿用上次缓存并标记 stale
+    try:
+        previous = load_cached_central_banks() or {}
+    except Exception:
+        previous = {}
+    prev_banks = previous.get("banks") or {}
+    prev_updated = previous.get("updated_at", "")
+    for bid in tasks:
+        cur = banks_out.get(bid) or {"id": bid, "ok": False, "errors": [], "metrics": []}
+        prev_bank = prev_banks.get(bid) or {}
+        prev_metrics = [m for m in (prev_bank.get("metrics") or []) if isinstance(m, dict) and m.get("id")]
+        if not cur.get("metrics") and prev_metrics:
+            stale_list = [dict(m, stale=True, cached_at=m.get("cached_at") or prev_updated) for m in prev_metrics]
+            banks_out[bid] = {**cur, "metrics": stale_list, "stale_from_cache": True, "cached_at": prev_updated}
+    prev_by_id = previous.get("metrics_by_id") or {}
+    for mid, item in prev_by_id.items():
+        if mid not in metrics_by_id and isinstance(item, dict):
+            metrics_by_id[mid] = dict(item, stale=True, cached_at=item.get("cached_at") or prev_updated)
+
     payload = {
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "banks": banks_out,
@@ -1063,6 +1687,7 @@ def run_macro_update_with_progress(group: str = "all", progress_cb: Any = None) 
     }
     selected = script_map.get(group, script_map["all"])
     no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    active_proxy, bypass_sys_proxy = _active_proxy_for_subprocesses()
     total_s = len(selected)
     for idx, (label, rel_script) in enumerate(selected, start=1):
         pct = 35 + int(idx * 50 / max(1, total_s))
@@ -1072,10 +1697,24 @@ def run_macro_update_with_progress(group: str = "all", progress_cb: Any = None) 
             if getattr(sys, "frozen", False)
             else [sys.executable, str(BASE_DIR / rel_script)]
         )
+        child_env = os.environ.copy()
+        if "china_market_collector" not in rel_script:
+            if active_proxy and active_proxy.startswith("http"):
+                child_env["HTTP_PROXY"] = active_proxy
+                child_env["HTTPS_PROXY"] = active_proxy
+                child_env["YF_PROXY"] = active_proxy
+                child_env.pop("NO_PROXY", None)
+                child_env.pop("no_proxy", None)
+            elif bypass_sys_proxy:
+                for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
+                    child_env.pop(k, None)
+                child_env["NO_PROXY"] = "*"
+                child_env["no_proxy"] = "*"
         try:
             p = subprocess.run(
                 cmd,
                 cwd=str(BASE_DIR),
+                env=child_env,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1139,6 +1778,9 @@ def list_data_sources() -> list[dict[str, Any]]:
 def test_data_source(source_id: str) -> dict[str, Any]:
     cfg = load_data_source_config()
 
+    if source_id in ("network", "proxy"):
+        return diagnose_network()
+
     if source_id in ("hkma", "boj", "fed", "ecb", "bis"):
         fn_map = {
             "hkma": fetch_hkma_all,
@@ -1147,12 +1789,23 @@ def test_data_source(source_id: str) -> dict[str, Any]:
             "ecb": fetch_ecb_all,
             "bis": fetch_bis_all,
         }
-        res = fn_map[source_id](timeout=14.0)
+        res = fn_map[source_id](timeout=20.0 if source_id == "bis" else 16.0)
         m_list = list((res.get("metrics") or {}).values())
+        errs = res.get("errors") or []
         sample = " | ".join(f"{x['label']}: {x['value']}{x['unit']} ({x['date']})" for x in m_list[:4])
         msg = f"OK (200, {res.get('latency_ms', 0)}ms) — 已成功拉取 {len(m_list)} 项指标 [{sample}]"
+        if res.get("ok") and errs:
+            msg += f" (另有 {len(errs)} 项拉取失败: {_compact_errors(errs)[:300]})"
         if not res.get("ok"):
-            msg = "; ".join(res.get("errors") or ["连接失败"])
+            msg = _compact_errors(errs) or "连接失败"
+            try:
+                cached = load_cached_central_banks() or {}
+                bank_cache = (cached.get("banks") or {}).get(source_id) or {}
+                n_cached = len(bank_cache.get("metrics") or [])
+                if n_cached:
+                    msg += f" | 已回退本地缓存 {n_cached} 项指标 (缓存时间 {bank_cache.get('cached_at') or cached.get('updated_at', '未知')})"
+            except Exception:
+                pass
         return {"id": source_id, "ok": bool(res.get("ok")), "status": 200 if res.get("ok") else 500, "message": msg, "metrics": m_list}
 
     if source_id == "boj_estat":
@@ -1222,7 +1875,7 @@ def test_data_source(source_id: str) -> dict[str, Any]:
 
     if source_id == "yfinance":
         url = "https://query1.finance.yahoo.com/v8/finance/chart/%5EGSPC?interval=1d&range=5d"
-        ok, code, msg = _probe_http(url)
+        ok, code, msg = _probe_http(url, headers={"User-Agent": APP_UA})
         return {"id": source_id, "ok": ok, "status": code, "message": msg}
 
     if source_id == "tushare":
@@ -1266,6 +1919,13 @@ def test_all_data_sources() -> list[dict[str, Any]]:
         "bis", "imf", "worldbank", "akshare", "tushare", "yfinance",
         "finnhub", "alphavantage",
     ]
+    load_data_source_config()
+    _reset_network_routes()
+    # 先做一次线路诊断: 结果置顶展示，且探测到的可用线路会被后续各数据源复用
+    try:
+        net = diagnose_network()
+    except Exception as exc:
+        net = {"id": "network", "ok": False, "message": f"网络诊断异常: {exc}"}
     results_map: dict[str, dict[str, Any]] = {}
     with ThreadPoolExecutor(max_workers=6) as pool:
         fut_map = {pool.submit(test_data_source, sid): sid for sid in ids}
@@ -1275,7 +1935,7 @@ def test_all_data_sources() -> list[dict[str, Any]]:
                 results_map[sid] = fut.result()
             except Exception as exc:
                 results_map[sid] = {"id": sid, "ok": False, "message": str(exc)}
-    return [results_map[sid] for sid in ids if sid in results_map]
+    return [net] + [results_map[sid] for sid in ids if sid in results_map]
 
 
 CENTRAL_BANK_INDICATOR_CATALOG: list[dict[str, str]] = [

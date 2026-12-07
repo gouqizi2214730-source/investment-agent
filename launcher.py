@@ -66,15 +66,25 @@ def _patch_ssl_compat() -> None:
 def _patch_fred_zero_key_fallback() -> None:
     """Allow macro_collector.py and rate_expectations.py to work with zero FRED_API_KEY via official fredgraph.csv."""
     unverified_ctx = ssl._create_unverified_context()
-    ua = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+    ua = "curl/8.5.0 InvestmentAgent/2.0"
 
     def _fetch_csv_rows(series_id: str, obs_start: str | None = None) -> list[tuple[str, float]]:
         url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
         if obs_start:
             url += f"&cosd={obs_start}"
-        req = urllib.request.Request(url, headers={"User-Agent": ua})
-        with urllib.request.urlopen(req, timeout=20, context=unverified_ctx) as resp:
-            text = resp.read().decode("utf-8", errors="replace")
+        text = ""
+        try:
+            import data_sources as _ds  # type: ignore
+
+            ok, _code, body, _ms = _ds._http_get_text(url, timeout=20.0)
+            if ok:
+                text = body
+            else:
+                raise RuntimeError(body)
+        except ImportError:
+            req = urllib.request.Request(url, headers={"User-Agent": ua, "Connection": "close"})
+            with urllib.request.urlopen(req, timeout=20, context=unverified_ctx) as resp:
+                text = resp.read().decode("utf-8", errors="replace")
         rows: list[tuple[str, float]] = []
         for line in text.splitlines()[1:]:
             parts = line.strip().split(",")
