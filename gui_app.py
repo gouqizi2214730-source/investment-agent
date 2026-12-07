@@ -1291,6 +1291,7 @@ class InvestmentAgentWindow(QMainWindow):
         form = QFormLayout(form_box)
         self.src_inputs = {}
         fields = [
+            ("GLOBAL_PROXY", "🌐 全局网络代理 (FRED/IMF/BIS/HKMA 等境外源，如 http://127.0.0.1:7890；留空自动探测系统代理/直连/本地端口)", "network"),
             ("HKMA_ENDPOINT", "🇭🇰 HKMA 香港金管局 (港元利率/汇率/总结余/存款/按揭)", "hkma"),
             ("BOJ_ENDPOINT", "🇯🇵 BOJ 日本央行 (日元利率/总资产/TANKAN/GDP/CPI/就业)", "boj"),
             ("BOJ_ESTAT_ENDPOINT", "🇯🇵 日本财务省 MOF / 统计局 (JGB 2Y/5Y/10Y/30Y 实时国债曲线)", "boj_estat"),
@@ -1398,7 +1399,10 @@ class InvestmentAgentWindow(QMainWindow):
         self._run_bg(f"测试 {source_id}", _job, _done)
 
     def _test_all_sources(self):
-        self.sources_log.setPlainText("正在并发测试全部数据源连通性...")
+        self._save_sources_config()
+        if hasattr(self, "src_tabs"):
+            self.src_tabs.setCurrentIndex(2)
+        self.sources_log.setPlainText("正在探测网络线路并并发测试全部数据源连通性...")
         def _job():
             if data_sources and hasattr(data_sources, "test_all_data_sources"):
                 results = data_sources.test_all_data_sources()
