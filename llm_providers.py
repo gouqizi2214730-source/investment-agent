@@ -1,12 +1,15 @@
 """Unified LLM provider registry, client, config persistence, and local API server."""
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
+import re
+from contextlib import contextmanager
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import urlparse
 
 import requests
@@ -188,7 +191,11 @@ def normalize_provider_key(raw: str | None) -> str:
 
 
 def normalize_base_url(url: str | None) -> str:
-    u = str(url or "").strip().rstrip("/")
+    u = re.sub(r"[\x00-\x1f\x7f]+", "", str(url or "")).strip().replace("：", ":").rstrip("/")
+    if u.lower().startswith("http://"):
+        u = "http://" + u[7:]
+    elif u.lower().startswith("https://"):
+        u = "https://" + u[8:]
     if u.endswith("/V1"):
         u = u[:-3] + "/v1"
     elif "/V1/" in u:
@@ -230,8 +237,16 @@ def save_llm_config(config: dict[str, Any]) -> Path:
 def is_local_url(url: str) -> bool:
     if not url:
         return False
-    host = (urlparse(url).hostname or "").lower()
-    return host in {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
+    host = (urlparse(url).hostname or "").strip().lower()
+    if not host:
+        return False
+    if host in {"localhost", "127.0.0.1", "0.0.0.0", "::1"} or host.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or ip.is_private or ip.is_link_local
+    except ValueError:
+        return False
 
 
 def resolve_llm_config(
@@ -332,6 +347,163 @@ def list_provider_presets() -> list[dict[str, Any]]:
     ]
 
 
+def _normalize_proxy_url(raw: str | None) -> str:
+    p = str(raw or "").strip()
+    if not p:
+        return ""
+    if "://" not in p:
+        p = "http://" + p
+    p = p.rstrip("/")
+    parsed = urlparse(p)
+    if parsed.scheme.lower() == "https" and (parsed.hostname or "").lower() in {"127.0.0.1", "localhost", "::1"}:
+        p = "http://" + p[len("https://"):]
+    return p
+
+
+def _extract_error_detail(resp: requests.Response) -> str:
+    try:
+        data = resp.json()
+        if isinstance(data, dict):
+            err = data.get("error")
+            if isinstance(err, dict):
+                msg = err.get("message") or err.get("detail") or err.get("msg") or err.get("code")
+                if msg:
+                    return str(msg).strip()[:320]
+            elif err:
+                return str(err).strip()[:320]
+            for k in ("message", "detail", "msg"):
+                if data.get(k):
+                    return str(data[k]).strip()[:320]
+    except Exception:
+        pass
+    text = re.sub(r"<[^>]+>", " ", (resp.text or "")).strip()
+    text = re.sub(r"\s+", " ", text)
+    return text[:320]
+
+
+def _raise_for_status_with_detail(resp: requests.Response) -> None:
+    if resp.status_code < 400:
+        return
+    detail = _extract_error_detail(resp)
+    reason = resp.reason or "Error"
+    kind = "Client Error" if resp.status_code < 500 else "Server Error"
+    msg = f"{resp.status_code} {kind}: {reason} for url: {resp.url}"
+    if detail and detail.lower() != reason.lower():
+        msg = f"{msg} | 服务端返回: {detail}"
+    raise requests.HTTPError(msg, response=resp)
+
+
+def _needs_https_retry(url: str, resp: requests.Response) -> bool:
+    if not url.startswith("http://") or resp.status_code != 400:
+        return False
+    body = (resp.text or "").lower()
+    return ("https" in body or "tls" in body or "ssl" in body) and (
+        "plain http" in body or "http request" in body or "https port" in body or "scheme" in body
+    )
+
+
+def _session_candidates(url: str) -> list[tuple[bool, dict[str, str] | None]]:
+    """返回 [(trust_env, explicit_proxies)] 候选序列。
+    本机/内网地址 (127.0.0.1/localhost/192.168.x.x 等) 强制 trust_env=False 直连，
+    彻底避免 Windows 系统代理 (<local> 不匹配 127.0.0.1) 拦截并触发 400 Invalid HTTP Request。
+    """
+    if is_local_url(url):
+        return [(False, None)]
+    candidates: list[tuple[bool, dict[str, str] | None]] = []
+    gp = _normalize_proxy_url(os.environ.get("GLOBAL_PROXY"))
+    if gp and gp.startswith("http"):
+        candidates.append((False, {"http": gp, "https": gp}))
+    candidates.append((True, None))
+    candidates.append((False, None))
+    return candidates
+
+
+def _http_request(
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str],
+    json_body: Any = None,
+    timeout: int | float = 60,
+) -> requests.Response:
+    req_headers = {"Accept": "application/json", "Connection": "close"}
+    req_headers.update(headers)
+    candidates = _session_candidates(url)
+    last_exc: Exception | None = None
+    for idx, (trust_env, proxies) in enumerate(candidates):
+        sess = requests.Session()
+        sess.trust_env = trust_env
+        if proxies is not None:
+            sess.proxies.update(proxies)
+        try:
+            resp = sess.request(method, url, headers=req_headers, json=json_body, timeout=timeout)
+            if is_local_url(url) and _needs_https_retry(url, resp):
+                https_url = "https://" + url[len("http://"):]
+                try:
+                    resp2 = sess.request(
+                        method, https_url, headers=req_headers, json=json_body, timeout=timeout, verify=False
+                    )
+                    return resp2
+                except Exception:
+                    return resp
+            return resp
+        except (requests.exceptions.ProxyError, requests.exceptions.ConnectionError, requests.exceptions.InvalidSchema) as exc:
+            last_exc = exc
+            if idx + 1 < len(candidates):
+                continue
+            raise
+        finally:
+            sess.close()
+    assert last_exc is not None
+    raise last_exc
+
+
+@contextmanager
+def _http_stream(
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str],
+    json_body: Any = None,
+    timeout: int | float = 90,
+) -> Iterator[requests.Response]:
+    req_headers = {"Accept": "text/event-stream, application/json", "Connection": "close"}
+    req_headers.update(headers)
+    candidates = _session_candidates(url)
+    last_exc: Exception | None = None
+    chosen_sess: requests.Session | None = None
+    chosen_resp: requests.Response | None = None
+    for idx, (trust_env, proxies) in enumerate(candidates):
+        sess = requests.Session()
+        sess.trust_env = trust_env
+        if proxies is not None:
+            sess.proxies.update(proxies)
+        try:
+            resp = sess.request(method, url, headers=req_headers, json=json_body, timeout=timeout, stream=True)
+            chosen_sess = sess
+            chosen_resp = resp
+            break
+        except (requests.exceptions.ProxyError, requests.exceptions.ConnectionError, requests.exceptions.InvalidSchema) as exc:
+            sess.close()
+            last_exc = exc
+            if idx + 1 < len(candidates):
+                continue
+            raise
+        except Exception:
+            sess.close()
+            raise
+    if chosen_resp is None or chosen_sess is None:
+        assert last_exc is not None
+        raise last_exc
+    try:
+        yield chosen_resp
+    finally:
+        try:
+            chosen_resp.close()
+        finally:
+            chosen_sess.close()
+
+
 def chat_completion(
     messages: list[dict[str, str]],
     config: dict[str, Any] | None = None,
@@ -344,7 +516,7 @@ def chat_completion(
         raise ValueError(f"Incomplete LLM config, missing: {', '.join(cfg.get('missing', []))}")
 
     base_url = cfg["base_url"].rstrip("/")
-    api_key = cfg["api_key"] or "local"
+    api_key = re.sub(r"[\x00-\x1f\x7f]+", "", str(cfg["api_key"] or "")).strip() or "local"
     model = cfg["model"]
     api_style = cfg.get("api_style", "openai")
 
@@ -364,17 +536,18 @@ def chat_completion(
         }
         if system_parts:
             payload["system"] = "\n".join(system_parts)
-        resp = requests.post(
+        resp = _http_request(
+            "POST",
             url,
             headers={
                 "x-api-key": api_key,
                 "anthropic-version": "2023-06-01",
                 "content-type": "application/json",
             },
-            json=payload,
+            json_body=payload,
             timeout=timeout,
         )
-        resp.raise_for_status()
+        _raise_for_status_with_detail(resp)
         data = resp.json()
         text = "".join(
             block.get("text", "")
@@ -384,26 +557,30 @@ def chat_completion(
         return {"content": text, "model": data.get("model", model), "raw": data}
 
     url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
-    resp = requests.post(
-        url,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-        json={
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        },
-        timeout=timeout,
-    )
-    resp.raise_for_status()
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    resp = _http_request("POST", url, headers=headers, json_body=payload, timeout=timeout)
+    if resp.status_code == 400:
+        # 兼容部分本地网关或推理模型 (o1/o3/gpt-5 等) 拒绝 temperature/max_tokens 参数的场景
+        minimal_payload = {"model": model, "messages": messages}
+        resp2 = _http_request("POST", url, headers=headers, json_body=minimal_payload, timeout=timeout)
+        if resp2.status_code < 400:
+            resp = resp2
+    _raise_for_status_with_detail(resp)
     data = resp.json()
     choices = data.get("choices") or []
     content = ""
     if choices and isinstance(choices[0], dict):
-        content = (choices[0].get("message") or {}).get("content", "")
+        msg_obj = choices[0].get("message") or {}
+        content = msg_obj.get("content") or msg_obj.get("reasoning_content") or ""
     return {"content": content, "model": data.get("model", model), "raw": data}
 
 
@@ -414,10 +591,11 @@ def list_remote_models(config: dict[str, Any] | None = None, timeout: int = 15) 
         return []
     if cfg.get("api_style") == "anthropic":
         return [cfg.get("model") or "claude-3-5-sonnet-latest"]
-    url = f"{base_url}/models"
-    headers = {"Authorization": f"Bearer {cfg.get('api_key') or 'local'}"}
-    resp = requests.get(url, headers=headers, timeout=timeout)
-    resp.raise_for_status()
+    url = base_url[:-len("/chat/completions")] + "/models" if base_url.endswith("/chat/completions") else f"{base_url}/models"
+    api_key = re.sub(r"[\x00-\x1f\x7f]+", "", str(cfg.get("api_key") or "")).strip() or "local"
+    headers = {"Authorization": f"Bearer {api_key}"}
+    resp = _http_request("GET", url, headers=headers, timeout=timeout)
+    _raise_for_status_with_detail(resp)
     data = resp.json()
     return [m["id"] for m in data.get("data", []) if isinstance(m, dict) and "id" in m]
 
@@ -442,10 +620,21 @@ def test_connection(config: dict[str, Any] | None = None) -> dict[str, Any]:
             "ok": True,
             "provider": cfg.get("provider"),
             "model": res.get("model"),
-            "reply": res.get("content", "").strip(),
+            "reply": res.get("content", "").strip() or "OK",
         }
     except Exception as exc:
-        return {"ok": False, "provider": cfg.get("provider"), "error": str(exc)}
+        err_msg = str(exc)
+        if cfg.get("is_local") or "400" in err_msg or "404" in err_msg:
+            try:
+                models = list_remote_models(cfg, timeout=5)
+                if models:
+                    sample = ", ".join(models[:6])
+                    err_msg += f"（服务端 /models 可达，可用模型: {sample}，请核对模型名称）"
+            except Exception:
+                pass
+        if cfg.get("is_local") and "invalid http request" in err_msg.lower():
+            err_msg += "（已绕过系统代理直连本机，若仍报 400 Invalid HTTP Request，请确认该端口运行的是 OpenAI 兼容 HTTP 服务而非代理/WebSocket/HTTPS 端口）"
+        return {"ok": False, "provider": cfg.get("provider"), "error": err_msg}
 
 
 def make_api_handler(default_config: dict[str, Any] | None = None):
@@ -579,7 +768,7 @@ def stream_chat_completion(
     messages.append({"role": "user", "content": prompt})
 
     base_url = cfg["base_url"].rstrip("/")
-    api_key = cfg["api_key"] or "local"
+    api_key = re.sub(r"[\x00-\x1f\x7f]+", "", str(cfg["api_key"] or "")).strip() or "local"
     model = cfg["model"]
     api_style = cfg.get("api_style", "openai")
 
@@ -596,14 +785,14 @@ def stream_chat_completion(
             if system_prompt:
                 payload["system"] = system_prompt
             chunks: list[str] = []
-            with requests.post(
+            with _http_stream(
+                "POST",
                 url,
                 headers={"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-                json=payload,
+                json_body=payload,
                 timeout=timeout,
-                stream=True,
             ) as resp:
-                resp.raise_for_status()
+                _raise_for_status_with_detail(resp)
                 for raw_line in resp.iter_lines(decode_unicode=True):
                     if not raw_line:
                         continue
@@ -631,14 +820,14 @@ def stream_chat_completion(
     else:
         try:
             url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
-            with requests.post(
+            with _http_stream(
+                "POST",
                 url,
                 headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json={"model": model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens, "stream": True},
+                json_body={"model": model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens, "stream": True},
                 timeout=timeout,
-                stream=True,
             ) as resp:
-                resp.raise_for_status()
+                _raise_for_status_with_detail(resp)
                 ctype = (resp.headers.get("content-type") or "").lower()
                 if "application/json" in ctype and "event-stream" not in ctype:
                     data = resp.json()
