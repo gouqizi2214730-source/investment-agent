@@ -550,15 +550,18 @@ class InvestmentAgentWindow(QMainWindow):
         self._refresh_local_api_status()
 
     def _run_bg(self, key: str, fn, callback):
-        self._bg_callbacks[key] = callback
+        # 每次任务使用唯一 job_id 登记回调: 同一按钮连续点击时, 先完成的任务不会抢走/丢失后一次的回调结果
+        self._bg_seq = getattr(self, "_bg_seq", 0) + 1
+        job_id = f"{key}#{self._bg_seq}"
+        self._bg_callbacks[job_id] = callback
         self.status_badge.setText(f"● 运行中: {key}")
         self.status_badge.setStyleSheet("color: #38BDF8; font-size: 12px; padding: 6px; background: transparent;")
         def _worker():
             try:
                 res = fn()
-                self.signals.finished.emit(key, str(res))
+                self.signals.finished.emit(job_id, str(res))
             except Exception as exc:
-                self.signals.error.emit(key, str(exc))
+                self.signals.error.emit(job_id, str(exc))
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_bg_finished(self, key: str, result: str):
@@ -1370,6 +1373,8 @@ class InvestmentAgentWindow(QMainWindow):
         for k, v in vals.items():
             if v:
                 os.environ[k] = v
+            else:
+                os.environ.pop(k, None)
         if data_sources and hasattr(data_sources, "save_data_source_config"):
             try:
                 data_sources.save_data_source_config(vals)
@@ -1601,7 +1606,7 @@ class InvestmentAgentWindow(QMainWindow):
         def _worker():
             try:
                 info = updater.check_for_updates(timeout=8)
-                if info and info.get("update_available"):
+                if info and (info.get("update_available") or info.get("has_update")):
                     self.signals.update_signal.emit(info)
             except Exception:
                 pass
@@ -1630,8 +1635,13 @@ class InvestmentAgentWindow(QMainWindow):
             except Exception:
                 self.model_upd_log.appendPlainText(out)
                 return
+            if info.get("error") and not info.get("latest_version"):
+                msg = f"检查更新失败（网络或代理异常，并非已是最新版本）：{str(info.get('error'))[:500]}"
+                self.model_upd_log.appendPlainText(f"[检查更新失败] {msg}")
+                QMessageBox.warning(self, "检查更新", msg)
+                return
             latest = info.get("latest_version") or info.get("tag_name") or APP_VERSION
-            if not info.get("update_available"):
+            if not (info.get("update_available") or info.get("has_update")):
                 msg = f"当前版本 v{APP_VERSION} 已是最新版本。"
                 self.model_upd_log.appendPlainText(msg)
                 QMessageBox.information(self, "检查更新", msg)

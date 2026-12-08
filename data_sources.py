@@ -123,6 +123,10 @@ COLLECTOR_GROUPS: dict[str, dict[str, Any]] = {
     "global": {"label": "全球跨资产市场与 Shiller 估值 (global + shiller)"},
 }
 
+# 允许用户显式清空的配置项 (默认值为空串的代理 / 密钥 / 自定义端点)
+_CLEARABLE_KEYS = frozenset(k for k, v in DEFAULT_SOURCE_CONFIG.items() if v == "")
+_PROXY_KEYS = ("GLOBAL_PROXY", "YF_PROXY", "YAHOO_PROXY")
+
 _CB_MEM_CACHE: dict[str, Any] | None = None
 _CB_LOCK = threading.Lock()
 
@@ -143,6 +147,7 @@ def load_data_source_config() -> dict[str, Any]:
                         cfg[k] = v
             except Exception:
                 pass
+    explicitly_cleared: set[str] = set()
     if CONFIG_FILE.is_file():
         try:
             saved = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
@@ -150,6 +155,11 @@ def load_data_source_config() -> dict[str, Any]:
                 for k, v in saved.items():
                     if v not in (None, ""):
                         cfg[k] = v
+                    elif k in _CLEARABLE_KEYS:
+                        # 用户在界面中显式清空的代理/密钥: 以 data_sources_config.json 为准,
+                        # 避免安装目录 .env (可能只读或残留旧值) 让已清空的失效代理"复活"
+                        cfg[k] = ""
+                        explicitly_cleared.add(k)
         except Exception:
             pass
     # Upgrade legacy broken default URLs
@@ -159,27 +169,32 @@ def load_data_source_config() -> dict[str, Any]:
         cfg["EUROSTAT_BASE_URL"] = DEFAULT_SOURCE_CONFIG["EUROSTAT_BASE_URL"]
     if "api.e-stat.go.jp" in str(cfg.get("BOJ_ESTAT_ENDPOINT", "")):
         cfg["BOJ_ESTAT_ENDPOINT"] = DEFAULT_SOURCE_CONFIG["BOJ_ESTAT_ENDPOINT"]
-    if cfg.get("GLOBAL_PROXY") and not cfg.get("YF_PROXY") and not cfg.get("YAHOO_PROXY"):
-        cfg["YF_PROXY"] = cfg["GLOBAL_PROXY"]
-    if cfg.get("YAHOO_PROXY") and not cfg.get("YF_PROXY"):
-        cfg["YF_PROXY"] = cfg["YAHOO_PROXY"]
-    elif cfg.get("YF_PROXY") and not cfg.get("YAHOO_PROXY"):
-        cfg["YAHOO_PROXY"] = cfg["YF_PROXY"]
+    cfg["YF_PROXY"] = _derive_yf_proxy(cfg)
     for k, v in cfg.items():
         if isinstance(v, str) and v:
             os.environ[k] = v
+        elif k in explicitly_cleared:
+            # 已显式清空的代理/密钥同步从进程环境移除, 防止网络层继续使用失效配置
+            os.environ.pop(k, None)
     return cfg
+
+
+def _derive_yf_proxy(cfg: dict[str, Any]) -> str:
+    """YF_PROXY 为派生值: Yahoo 专用代理 > 全局代理 > 旧版手工配置的 YF_PROXY。
+    不再反向回填到界面可见的 YAHOO_PROXY, 避免用户清空全局代理后旧代理仍残留在 Yahoo 字段中。"""
+    for k in ("YAHOO_PROXY", "GLOBAL_PROXY"):
+        v = str(cfg.get(k) or "").strip()
+        if v:
+            return v
+    return str(cfg.get("YF_PROXY") or "").strip()
 
 
 def save_data_source_config(new_cfg: dict[str, Any]) -> dict[str, Any]:
     cfg = load_data_source_config()
     cfg.update(new_cfg)
-    if cfg.get("YAHOO_PROXY"):
-        cfg["YF_PROXY"] = cfg["YAHOO_PROXY"]
-    elif cfg.get("GLOBAL_PROXY"):
-        cfg["YF_PROXY"] = cfg["GLOBAL_PROXY"]
-    elif ("YAHOO_PROXY" in new_cfg or "GLOBAL_PROXY" in new_cfg) and not new_cfg.get("YF_PROXY"):
+    if ("YAHOO_PROXY" in new_cfg or "GLOBAL_PROXY" in new_cfg) and "YF_PROXY" not in new_cfg:
         cfg["YF_PROXY"] = ""
+    cfg["YF_PROXY"] = _derive_yf_proxy(cfg)
     if cfg.get("CUSTOM_SOURCE_URL"):
         cfg["CUSTOM_DATA_ENDPOINT"] = cfg["CUSTOM_SOURCE_URL"]
     _reset_network_routes()
@@ -193,8 +208,26 @@ def save_data_source_config(new_cfg: dict[str, Any]) -> dict[str, Any]:
             pass
     for k, v in cfg.items():
         if isinstance(v, str):
-            os.environ[k] = v
+            if v or k not in _PROXY_KEYS:
+                os.environ[k] = v
+            else:
+                os.environ.pop(k, None)
     return cfg
+
+
+
+def _endpoint(key: str) -> str:
+    """读取用户在界面中配置的接口地址 (data_sources_config.json / .env → os.environ), 未配置则回退默认值。"""
+    v = str(os.environ.get(key) or "").strip()
+    if not v.lower().startswith(("http://", "https://")):
+        v = str(DEFAULT_SOURCE_CONFIG.get(key) or "")
+    return v.rstrip("/")
+
+
+def _fred_csv_url(series_id: str, cosd: str) -> str:
+    base = _endpoint("FED_ENDPOINT")
+    sep = "&" if "?" in base else "?"
+    return f"{base}{sep}id={urllib.parse.quote(series_id)}&cosd={cosd}"
 
 
 # ---------------------------------------------------------------------------
@@ -768,9 +801,7 @@ def diagnose_network(timeout: float = 7.0) -> dict[str, Any]:
     """逐条线路探测境外数据源 (FRED 公开 CSV) 可达性，记忆全局优先线路并给出修复建议。"""
     global _PREFERRED_ROUTE
     load_data_source_config()
-    probe_url = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DFF&cosd=" + (
-        datetime.now().replace(day=1).strftime("%Y-%m-%d")
-    )
+    probe_url = _fred_csv_url("DFF", datetime.now().replace(day=1).strftime("%Y-%m-%d"))
     routes = _candidate_routes(apply_preferred=False)
     hdrs = {"User-Agent": DEFAULT_UA, "Accept": "text/csv, */*", "Connection": "close"}
 
@@ -862,7 +893,7 @@ def _fetch_fred_batch(
 
     def _one(defn: tuple[str, str, str, str, str]) -> tuple[str, dict[str, Any] | None, str | None]:
         fred_id, mid, label, cat, unit = defn
-        url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={fred_id}&cosd=2021-01-01"
+        url = _fred_csv_url(fred_id, "2021-01-01")
         ok, _, body, _ = _http_get_text(url, timeout=timeout)
         if not ok:
             return mid, None, f"{fred_id}: {body}"
@@ -889,7 +920,7 @@ def _fetch_fred_batch(
 def fetch_hkma_all(timeout: float = 16.0) -> dict[str, Any]:
     """HKMA 香港金管局全量数据: 港元利率、汇率、货币基础、银行同业流动性、外汇基金票据及债券、客户存款、按揭信贷"""
     t0 = time.perf_counter()
-    base = "https://api.hkma.gov.hk/public/market-data-and-statistics"
+    base = _endpoint("HKMA_ENDPOINT")
     metrics: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
 
@@ -1043,7 +1074,7 @@ def fetch_boj_all(timeout: float = 14.0) -> dict[str, Any]:
     errors: list[str] = []
 
     # (A) 日本财务省 MOF 实时国债收益率曲线 (JGB 2Y / 5Y / 10Y / 30Y)
-    mof_url = "https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/jgbcme.csv"
+    mof_url = _endpoint("BOJ_ESTAT_ENDPOINT")
     ok_mof, _, body_mof, _ = _http_get_text(mof_url, timeout=timeout)
     if ok_mof:
         try:
@@ -1157,7 +1188,9 @@ def fetch_ecb_all(timeout: float = 14.0) -> dict[str, Any]:
     errors: list[str] = []
 
     # (A) Eurostat 欧盟统计局官方 JSON-stat 2.0: 欧元区 HICP 年度同比通胀率 (%)
-    eu_url = "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/prc_hicp_manr?geo=EA&coicop=CP00&lastTimePeriod=24"
+    eu_url = _endpoint("EUROSTAT_BASE_URL")
+    if eu_url == DEFAULT_SOURCE_CONFIG["EUROSTAT_BASE_URL"]:
+        eu_url = eu_url.replace("lastTimePeriod=12", "lastTimePeriod=24")
     ok_eu, _, body_eu, _ = _http_get_text(eu_url, timeout=timeout)
     if ok_eu:
         try:
@@ -1231,13 +1264,14 @@ def fetch_bis_all(timeout: float = 16.0) -> dict[str, Any]:
             pts.sort(key=lambda x: x[0])
         return by_area
 
+    _bis = _endpoint("BIS_ENDPOINT")
     bis_tasks = [
-        ("cbpol", "https://stats.bis.org/api/v1/data/WS_CBPOL/M.US+XM+JP+CN+HK?format=csv&startPeriod=2022-01"),
-        ("eer", "https://stats.bis.org/api/v1/data/WS_EER/M.R.B.US+XM+JP+CN+HK?format=csv&startPeriod=2022-01"),
-        ("tc", "https://stats.bis.org/api/v1/data/WS_TC/Q.US+XM+JP+CN+HK.P.A.M.770.A?format=csv&startPeriod=2020-Q1"),
-        ("spp", "https://stats.bis.org/api/v1/data/WS_SPP/Q.US+XM+JP+CN+HK.R.628?format=csv&startPeriod=2020-Q1"),
-        ("dsr", "https://stats.bis.org/api/v1/data/WS_DSR/Q.US+JP+CN+HK.P?format=csv&startPeriod=2020-Q1"),
-        ("imf", "https://www.imf.org/external/datamapper/api/v1/NGDP_RPCH/USA/CHN/JPN/DEU/HKG"),
+        ("cbpol", f"{_bis}/WS_CBPOL/M.US+XM+JP+CN+HK?format=csv&startPeriod=2022-01"),
+        ("eer", f"{_bis}/WS_EER/M.R.B.US+XM+JP+CN+HK?format=csv&startPeriod=2022-01"),
+        ("tc", f"{_bis}/WS_TC/Q.US+XM+JP+CN+HK.P.A.M.770.A?format=csv&startPeriod=2020-Q1"),
+        ("spp", f"{_bis}/WS_SPP/Q.US+XM+JP+CN+HK.R.628?format=csv&startPeriod=2020-Q1"),
+        ("dsr", f"{_bis}/WS_DSR/Q.US+JP+CN+HK.P?format=csv&startPeriod=2020-Q1"),
+        ("imf", _endpoint("IMF_BASE_URL")),
     ]
     fetched: dict[str, tuple[bool, str]] = {}
     with ThreadPoolExecutor(max_workers=6) as pool:
@@ -1809,14 +1843,14 @@ def test_data_source(source_id: str) -> dict[str, Any]:
         return {"id": source_id, "ok": bool(res.get("ok")), "status": 200 if res.get("ok") else 500, "message": msg, "metrics": m_list}
 
     if source_id == "boj_estat":
-        mof_url = "https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/jgbcme.csv"
+        mof_url = _endpoint("BOJ_ESTAT_ENDPOINT")
         ok, code, body, ms = _http_get_text(mof_url, timeout=14.0)
         if ok and "Date" in body:
             return {"id": source_id, "ok": True, "status": 200, "message": f"OK (200, {ms}ms) — 日本财务省 JGB 实时国债收益率曲线正常"}
         return {"id": source_id, "ok": False, "status": code, "message": body}
 
     if source_id == "eurostat":
-        eu_url = "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/prc_hicp_manr?geo=EA&coicop=CP00&lastTimePeriod=3"
+        eu_url = _endpoint("EUROSTAT_BASE_URL")
         ok, code, body, ms = _http_get_text(eu_url, timeout=14.0)
         if ok:
             try:
@@ -1831,7 +1865,7 @@ def test_data_source(source_id: str) -> dict[str, Any]:
         return {"id": source_id, "ok": False, "status": code, "message": body}
 
     if source_id == "imf":
-        imf_url = "https://www.imf.org/external/datamapper/api/v1/NGDP_RPCH/USA/CHN/JPN/DEU/HKG"
+        imf_url = _endpoint("IMF_BASE_URL")
         ok, code, body, ms = _http_get_text(imf_url, timeout=16.0)
         if ok:
             try:
@@ -1844,7 +1878,7 @@ def test_data_source(source_id: str) -> dict[str, Any]:
         return {"id": source_id, "ok": False, "status": code, "message": body}
 
     if source_id == "worldbank":
-        wb_url = "https://api.worldbank.org/v2/country/US;CN;JP/indicator/NY.GDP.MKTP.KD.ZG?format=json&per_page=6"
+        wb_url = _endpoint("WORLDBANK_BASE_URL")
         ok, code, body, ms = _http_get_text(wb_url, timeout=16.0)
         if ok:
             return {"id": source_id, "ok": True, "status": 200, "message": f"OK (200, {ms}ms) — 世界银行宏观 GDP 数据库连接正常"}
@@ -1857,7 +1891,7 @@ def test_data_source(source_id: str) -> dict[str, Any]:
             ok, code, msg = _probe_http(url)
             if ok:
                 return {"id": source_id, "ok": True, "status": code, "message": f"{msg} — FRED API Key 验证通过"}
-        ok, code, body, ms = _http_get_text("https://fred.stlouisfed.org/graph/fredgraph.csv?id=DFF&cosd=2025-01-01", timeout=14.0)
+        ok, code, body, ms = _http_get_text(_fred_csv_url("DFF", "2025-01-01"), timeout=14.0)
         if ok:
             pts = _parse_fred_csv(body, max_points=5)
             if pts:
@@ -2071,3 +2105,8 @@ def load_metric_registry_summary() -> list[dict[str, Any]]:
 def get_registry_source_mapping() -> list[dict[str, Any]]:
     """GUI 兼容入口: 返回包含五大央行 77+ 核心指标与上游注册表的完整指标映射表"""
     return load_metric_registry_summary()
+
+
+def run_macro_update(group: str = "all", progress_cb: Any = None) -> str:
+    """兼容别名: 本地 API (POST /api/datasources {"action": "update"}) 等旧调用方使用。"""
+    return run_macro_update_with_progress(group=group, progress_cb=progress_cb)

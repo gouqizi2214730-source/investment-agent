@@ -30,14 +30,14 @@ jobs:
             git remote add upstream https://github.com/bojing951-hash/investment-agent.git || git remote set-url upstream https://github.com/bojing951-hash/investment-agent.git
             git fetch upstream
             UPSTREAM_REF=$(git rev-parse --verify upstream/main 2>/dev/null || git rev-parse --verify upstream/master)
-            mkdir -p /tmp/custom_backup/.github/workflows /tmp/custom_backup/installer /tmp/custom_backup/scripts
-            for f in gui_app.py scripts/generate_icon.py llm_providers.py updater.py launcher.py data_sources.py installer/investment-agent.iss .github/workflows/release-exe.yml; do
+            mkdir -p /tmp/custom_backup/.github/workflows /tmp/custom_backup/installer /tmp/custom_backup/scripts /tmp/custom_backup/tests
+            for f in gui_app.py scripts/generate_icon.py llm_providers.py updater.py launcher.py data_sources.py installer/investment-agent.iss .github/workflows/release-exe.yml .env.example tests/test_data_sources_network.py tests/test_llm_providers_proxy.py tests/test_desktop_audit_fixes.py; do
               if [ -f "$f" ]; then
                 cp "$f" "/tmp/custom_backup/$f"
               fi
             done
             git checkout "$UPSTREAM_REF" -- .
-            for f in gui_app.py scripts/generate_icon.py llm_providers.py updater.py launcher.py data_sources.py installer/investment-agent.iss .github/workflows/release-exe.yml; do
+            for f in gui_app.py scripts/generate_icon.py llm_providers.py updater.py launcher.py data_sources.py installer/investment-agent.iss .github/workflows/release-exe.yml .env.example tests/test_data_sources_network.py tests/test_llm_providers_proxy.py tests/test_desktop_audit_fixes.py; do
               if [ -f "/tmp/custom_backup/$f" ]; then
                 mkdir -p "$(dirname "$f")"
                 cp "/tmp/custom_backup/$f" "$f"
@@ -52,19 +52,35 @@ jobs:
             echo "Upstream repo unavailable, continuing with current code."
           fi
 
+      - name: Detect changes since last release
+        id: changes
+        shell: bash
+        run: |
+          git fetch --tags --force >/dev/null 2>&1 || true
+          LAST_TAG=$(git tag --list 'v0.31.*' --sort=-v:refname | head -n 1)
+          SKIP=false
+          if [ "${{ github.event_name }}" = "schedule" ] && [ -n "$LAST_TAG" ] && git diff --quiet "$LAST_TAG" HEAD; then
+            echo "No code changes since $LAST_TAG; skipping scheduled release (避免每天推送内容相同的新版本)."
+            SKIP=true
+          fi
+          echo "skip=$SKIP" >> "$GITHUB_OUTPUT"
+
       - name: Set up Python 3.11
+        if: steps.changes.outputs.skip != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Install dependencies and PyInstaller
+        if: steps.changes.outputs.skip != 'true'
         shell: bash
         run: |
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-          pip install pyinstaller customtkinter PySide6 Pillow
+          pip install pyinstaller customtkinter PySide6 Pillow PySocks
 
       - name: Stamp dynamic version & Build InvestmentAgent-win64.exe
+        if: steps.changes.outputs.skip != 'true'
         shell: bash
         run: |
           VER="0.31.${GITHUB_RUN_NUMBER}"
@@ -77,6 +93,8 @@ jobs:
             --noconsole --icon=assets/icon.ico --add-data "assets;assets" \
             --hidden-import llm_providers \
             --hidden-import updater \
+            --hidden-import socks \
+            --hidden-import urllib3.contrib.socks \
             --hidden-import yfinance --collect-submodules yfinance --collect-data yfinance \
             --hidden-import akshare --collect-data akshare \
             --hidden-import tushare --collect-data tushare \
@@ -101,8 +119,10 @@ jobs:
           cp assets/icon.ico dist/InvestmentAgent/icon.ico
           cp assets/icon.png dist/InvestmentAgent/icon.png
       - name: Self-test InvestmentAgent-win64.exe
+        if: steps.changes.outputs.skip != 'true'
         run: python -c "import subprocess, sys, os; r = subprocess.run([r'dist\InvestmentAgent\InvestmentAgent.exe', '--mode', 'self-test']); sys.stdout.buffer.write(open('self_test_error.log', 'rb').read()) if r.returncode != 0 and os.path.exists('self_test_error.log') else None; sys.exit(r.returncode)"
       - name: Build Inno Setup installer
+        if: steps.changes.outputs.skip != 'true'
         shell: pwsh
         run: |
           if (-not (Get-Command iscc -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) { choco install innosetup -y }
@@ -111,6 +131,7 @@ jobs:
           ls dist/InvestmentAgent-Setup-win64.exe
           
       - name: Release v0.31.${{ github.run_number }}
+        if: steps.changes.outputs.skip != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v0.31.${{ github.run_number }}

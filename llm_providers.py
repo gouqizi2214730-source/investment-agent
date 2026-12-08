@@ -402,6 +402,33 @@ def _needs_https_retry(url: str, resp: requests.Response) -> bool:
     )
 
 
+def _ca_bundle_verify() -> "str | bool":
+    """trust_env=False 时 requests 不再读取 REQUESTS_CA_BUNDLE/CURL_CA_BUNDLE, 这里显式沿用 (企业内网自签 CA 场景)。"""
+    for k in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+        v = os.environ.get(k, "").strip()
+        if v and os.path.exists(v):
+            return v
+    return True
+
+
+_GLOBAL_PROXY_LOADED = False
+
+
+def _global_proxy_setting() -> str:
+    """读取数据源页配置的 GLOBAL_PROXY。若用户直接进入模型页 (尚未加载数据源配置), 先懒加载一次配置。"""
+    global _GLOBAL_PROXY_LOADED
+    if not _GLOBAL_PROXY_LOADED:
+        _GLOBAL_PROXY_LOADED = True
+        if "GLOBAL_PROXY" not in os.environ:
+            try:
+                import data_sources  # noqa: WPS433 (延迟导入, 避免循环依赖)
+
+                data_sources.load_data_source_config()
+            except Exception:
+                pass
+    return os.environ.get("GLOBAL_PROXY", "")
+
+
 def _session_candidates(url: str) -> list[tuple[bool, dict[str, str] | None]]:
     """返回 [(trust_env, explicit_proxies)] 候选序列。
     本机/内网地址 (127.0.0.1/localhost/192.168.x.x 等) 强制 trust_env=False 直连，
@@ -410,9 +437,13 @@ def _session_candidates(url: str) -> list[tuple[bool, dict[str, str] | None]]:
     if is_local_url(url):
         return [(False, None)]
     candidates: list[tuple[bool, dict[str, str] | None]] = []
-    gp = _normalize_proxy_url(os.environ.get("GLOBAL_PROXY"))
-    if gp and gp.startswith("http"):
-        candidates.append((False, {"http": gp, "https": gp}))
+    gp = _normalize_proxy_url(_global_proxy_setting())
+    if gp:
+        if gp.lower().startswith("socks5://"):
+            # socks5h: 由代理端解析域名 (requests 需 PySocks; 未安装时抛 InvalidSchema 并自动回退下一线路)
+            gp = "socks5h://" + gp[len("socks5://"):]
+        if gp.lower().startswith(("http://", "https://", "socks5h://", "socks4://", "socks4a://")):
+            candidates.append((False, {"http": gp, "https": gp}))
     candidates.append((True, None))
     candidates.append((False, None))
     return candidates
@@ -433,6 +464,8 @@ def _http_request(
     for idx, (trust_env, proxies) in enumerate(candidates):
         sess = requests.Session()
         sess.trust_env = trust_env
+        if not trust_env:
+            sess.verify = _ca_bundle_verify()
         if proxies is not None:
             sess.proxies.update(proxies)
         try:
@@ -476,6 +509,8 @@ def _http_stream(
     for idx, (trust_env, proxies) in enumerate(candidates):
         sess = requests.Session()
         sess.trust_env = trust_env
+        if not trust_env:
+            sess.verify = _ca_bundle_verify()
         if proxies is not None:
             sess.proxies.update(proxies)
         try:
@@ -703,7 +738,9 @@ def make_api_handler(default_config: dict[str, Any] | None = None):
                     elif action == "test":
                         self._send_json(200, {"ok": True, "results": data_sources.test_all_data_sources()})
                     elif action == "update":
-                        self._send_json(200, {"ok": True, "result": data_sources.run_macro_update()})
+                        group = str(body.get("group") or "all")
+                        update_fn = getattr(data_sources, "run_macro_update_with_progress", None) or getattr(data_sources, "run_macro_update")
+                        self._send_json(200, {"ok": True, "result": update_fn(group=group)})
                     else:
                         self._send_json(400, {"error": f"Unknown action: {action}"})
                     return
@@ -772,8 +809,35 @@ def stream_chat_completion(
     model = cfg["model"]
     api_style = cfg.get("api_style", "openai")
 
-    if api_style == "anthropic":
-        try:
+    # 已推送给界面的分片: 一旦开始输出, 中途异常时不再整段重发 (避免界面内容重复), 而是保留已输出内容并提示中断
+    chunks: list[str] = []
+    reasoning: list[str] = []
+
+    def _emit(piece: str) -> None:
+        chunks.append(piece)
+        if on_chunk:
+            on_chunk(piece)
+
+    def _iter_sse(resp: requests.Response) -> Iterator[dict[str, Any]]:
+        for raw_line in resp.iter_lines(decode_unicode=True):
+            if not raw_line:
+                continue
+            line = raw_line.strip()
+            if not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if data_str == "[DONE]":
+                break
+            try:
+                evt = json.loads(data_str)
+            except Exception:
+                continue
+            if isinstance(evt, dict):
+                yield evt
+
+    stream_err: Exception | None = None
+    try:
+        if api_style == "anthropic":
             url = base_url if base_url.endswith("/messages") else f"{base_url}/v1/messages"
             payload: dict[str, Any] = {
                 "model": model,
@@ -784,7 +848,6 @@ def stream_chat_completion(
             }
             if system_prompt:
                 payload["system"] = system_prompt
-            chunks: list[str] = []
             with _http_stream(
                 "POST",
                 url,
@@ -793,32 +856,14 @@ def stream_chat_completion(
                 timeout=timeout,
             ) as resp:
                 _raise_for_status_with_detail(resp)
-                for raw_line in resp.iter_lines(decode_unicode=True):
-                    if not raw_line:
-                        continue
-                    line = raw_line.strip()
-                    if not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        evt = json.loads(data_str)
-                    except Exception:
-                        continue
+                for evt in _iter_sse(resp):
                     if evt.get("type") == "content_block_delta":
-                        delta = (evt.get("delta") or {}).get("text", "")
-                        if delta:
-                            chunks.append(delta)
-                            if on_chunk:
-                                on_chunk(delta)
-            full_text = "".join(chunks)
-            if full_text:
-                return full_text
-        except Exception:
-            pass
-    else:
-        try:
+                        delta_obj = evt.get("delta") or {}
+                        if delta_obj.get("text"):
+                            _emit(delta_obj["text"])
+                        elif delta_obj.get("thinking"):
+                            reasoning.append(delta_obj["thinking"])
+        else:
             url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
             with _http_stream(
                 "POST",
@@ -832,36 +877,32 @@ def stream_chat_completion(
                 if "application/json" in ctype and "event-stream" not in ctype:
                     data = resp.json()
                     choices = data.get("choices") or []
-                    content = (choices[0].get("message") or {}).get("content", "") if choices and isinstance(choices[0], dict) else ""
-                    if content and on_chunk:
-                        on_chunk(content)
-                    return content
-                chunks = []
-                for raw_line in resp.iter_lines(decode_unicode=True):
-                    if not raw_line:
-                        continue
-                    line = raw_line.strip()
-                    if not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        evt = json.loads(data_str)
-                    except Exception:
-                        continue
-                    choices = evt.get("choices") or []
-                    if choices and isinstance(choices[0], dict):
-                        delta = (choices[0].get("delta") or {}).get("content") or ""
-                        if delta:
-                            chunks.append(delta)
-                            if on_chunk:
-                                on_chunk(delta)
-                full_text = "".join(chunks)
-                if full_text:
-                    return full_text
-        except Exception:
-            pass
+                    msg_obj = (choices[0].get("message") or {}) if choices and isinstance(choices[0], dict) else {}
+                    content = msg_obj.get("content") or msg_obj.get("reasoning_content") or ""
+                    if content:
+                        _emit(content)
+                        return content
+                else:
+                    for evt in _iter_sse(resp):
+                        choices = evt.get("choices") or []
+                        if choices and isinstance(choices[0], dict):
+                            delta_obj = choices[0].get("delta") or {}
+                            if delta_obj.get("content"):
+                                _emit(delta_obj["content"])
+                            elif delta_obj.get("reasoning_content"):
+                                reasoning.append(delta_obj["reasoning_content"])
+    except Exception as exc:
+        stream_err = exc
+
+    if chunks:
+        if stream_err is not None:
+            _emit(f"\n\n[流式输出中断: {stream_err}]")
+        return "".join(chunks)
+    if reasoning and stream_err is None:
+        # 推理模型仅返回思考内容: 直接展示, 避免再整段重新请求一次 (双倍耗时与费用)
+        text = "".join(reasoning)
+        _emit(text)
+        return text
 
     res = chat_completion(messages, config=cfg, temperature=temperature, max_tokens=max_tokens, timeout=timeout)
     text = res.get("content", "")
