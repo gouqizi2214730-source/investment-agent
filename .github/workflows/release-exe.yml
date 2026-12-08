@@ -31,18 +31,25 @@ jobs:
             git fetch upstream
             UPSTREAM_REF=$(git rev-parse --verify upstream/main 2>/dev/null || git rev-parse --verify upstream/master)
             mkdir -p /tmp/custom_backup/.github/workflows /tmp/custom_backup/installer /tmp/custom_backup/scripts /tmp/custom_backup/tests
-            for f in gui_app.py scripts/generate_icon.py llm_providers.py updater.py launcher.py data_sources.py installer/investment-agent.iss .github/workflows/release-exe.yml .env.example tests/test_data_sources_network.py tests/test_llm_providers_proxy.py tests/test_desktop_audit_fixes.py; do
+            for f in gui_app.py scripts/generate_icon.py llm_providers.py updater.py launcher.py data_sources.py installer/investment-agent.iss .github/workflows/release-exe.yml .env.example tests/test_data_sources_network.py tests/test_llm_providers_proxy.py tests/test_desktop_audit_fixes.py tests/test_desktop_architecture.py; do
               if [ -f "$f" ]; then
                 cp "$f" "/tmp/custom_backup/$f"
               fi
             done
+            if [ -d ia_desktop ]; then
+              cp -r ia_desktop /tmp/custom_backup/ia_desktop
+            fi
             git checkout "$UPSTREAM_REF" -- .
-            for f in gui_app.py scripts/generate_icon.py llm_providers.py updater.py launcher.py data_sources.py installer/investment-agent.iss .github/workflows/release-exe.yml .env.example tests/test_data_sources_network.py tests/test_llm_providers_proxy.py tests/test_desktop_audit_fixes.py; do
+            for f in gui_app.py scripts/generate_icon.py llm_providers.py updater.py launcher.py data_sources.py installer/investment-agent.iss .github/workflows/release-exe.yml .env.example tests/test_data_sources_network.py tests/test_llm_providers_proxy.py tests/test_desktop_audit_fixes.py tests/test_desktop_architecture.py; do
               if [ -f "/tmp/custom_backup/$f" ]; then
                 mkdir -p "$(dirname "$f")"
                 cp "/tmp/custom_backup/$f" "$f"
               fi
             done
+            if [ -d /tmp/custom_backup/ia_desktop ]; then
+              rm -rf ia_desktop
+              cp -r /tmp/custom_backup/ia_desktop ia_desktop
+            fi
             git add -A
             if ! git diff --cached --quiet; then
               git commit -m "Sync upstream bojing951-hash/investment-agent [skip ci]"
@@ -79,18 +86,28 @@ jobs:
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
           pip install pyinstaller customtkinter PySide6 Pillow PySocks
 
+      - name: Run desktop offline unit tests
+        if: steps.changes.outputs.skip != 'true'
+        shell: bash
+        run: |
+          python -m compileall -q ia_desktop
+          python -m unittest -v tests/test_data_sources_network.py tests/test_llm_providers_proxy.py tests/test_desktop_audit_fixes.py tests/test_desktop_architecture.py
+
       - name: Stamp dynamic version & Build InvestmentAgent-win64.exe
         if: steps.changes.outputs.skip != 'true'
         shell: bash
         run: |
           VER="0.31.${GITHUB_RUN_NUMBER}"
           sed -i "s/^APP_VERSION = .*/APP_VERSION = \"${VER}\"/" updater.py
+          sed -i "s/^APP_VERSION: str = .*/APP_VERSION: str = \"${VER}\"/" ia_desktop/update/version.py
           sed -i "s/^#define MyAppVersion .*/#define MyAppVersion \"${VER}\"/" installer/investment-agent.iss || true
           python scripts/generate_icon.py
           python -m py_compile gui_app.py launcher.py updater.py llm_providers.py data_sources.py
+          python -m compileall -q ia_desktop
           pyinstaller --noconfirm --clean --onedir --name InvestmentAgent \
               --add-data "*.py;." \
             --noconsole --icon=assets/icon.ico --add-data "assets;assets" \
+            --hidden-import ia_desktop --collect-submodules ia_desktop \
             --hidden-import llm_providers \
             --hidden-import updater \
             --hidden-import socks \

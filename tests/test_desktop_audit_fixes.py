@@ -363,11 +363,18 @@ class DataSourcesConfigAndEndpointsTests(unittest.TestCase):
 
 class GuiAndWorkflowStaticAuditTests(unittest.TestCase):
     def test_gui_app_syntax_and_fix_markers(self):
-        src = (ROOT / "gui_app.py").read_text(encoding="utf-8")
-        ast.parse(src)
-        self.assertIn("job_id = f\"{key}#{self._bg_seq}\"", src)
-        self.assertIn("info.get(\"update_available\") or info.get(\"has_update\")", src)
-        self.assertIn("检查更新失败（网络或代理异常，并非已是最新版本）", src)
+        for rel in (
+            "gui_app.py",
+            "ia_desktop/ui/tasks.py",
+            "ia_desktop/ui/main_window.py",
+            "ia_desktop/ui/pages/settings_page.py",
+        ):
+            ast.parse((ROOT / rel).read_text(encoding="utf-8"))
+        tasks_src = (ROOT / "ia_desktop/ui/tasks.py").read_text(encoding="utf-8")
+        settings_src = (ROOT / "ia_desktop/ui/pages/settings_page.py").read_text(encoding="utf-8")
+        self.assertIn('job_id = f"{label}#{self._seq}"', tasks_src)
+        self.assertIn('info.get("update_available") or info.get("has_update")', settings_src)
+        self.assertIn("检查更新失败（网络或代理异常，并非已是最新版本）", settings_src)
 
     def test_release_workflow_protects_custom_tests_and_bundles_pysocks(self):
         wf = (ROOT / ".github/workflows/release-exe.yml").read_text(encoding="utf-8")
@@ -376,8 +383,12 @@ class GuiAndWorkflowStaticAuditTests(unittest.TestCase):
             "tests/test_data_sources_network.py",
             "tests/test_llm_providers_proxy.py",
             "tests/test_desktop_audit_fixes.py",
+            "tests/test_desktop_architecture.py",
         ):
-            self.assertEqual(wf.count(fname), 2, f"{fname} must be in both backup and restore loops")
+            self.assertGreaterEqual(wf.count(fname), 2, f"{fname} must be in both backup and restore loops")
+        self.assertIn("cp -r ia_desktop /tmp/custom_backup/ia_desktop", wf)
+        self.assertIn("cp -r /tmp/custom_backup/ia_desktop ia_desktop", wf)
+        self.assertIn("--collect-submodules ia_desktop", wf)
         self.assertIn("PySocks", wf)
         self.assertIn("--hidden-import socks", wf)
         self.assertIn("if: steps.changes.outputs.skip != 'true'", wf)
