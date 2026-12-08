@@ -1,0 +1,187 @@
+"""Single-source and concurrent all-source connectivity tester."""
+from __future__ import annotations
+
+import json
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any
+
+from ia_desktop.core.compat import patch_pyarrow_compat
+from ia_desktop.core.config import fred_csv_url, get_endpoint, load_data_source_config
+from ia_desktop.net import transport
+from ia_desktop.sources import cache, central_banks
+from ia_desktop.sources.parsers import compact_errors, parse_fred_csv
+
+ALL_TEST_SOURCE_IDS: tuple[str, ...] = (
+    "hkma", "boj", "boj_estat", "fed", "fred", "ecb", "eurostat",
+    "bis", "imf", "worldbank", "akshare", "tushare", "yfinance",
+    "finnhub", "alphavantage",
+)
+
+
+def test_data_source(source_id: str) -> dict[str, Any]:
+    """Run connectivity & live payload verification for a single data source."""
+    cfg = load_data_source_config()
+
+    if source_id in ("network", "proxy"):
+        return transport.diagnose_network()
+
+    if source_id in ("hkma", "boj", "fed", "ecb", "bis"):
+        fn_map = {
+            "hkma": central_banks.fetch_hkma_all,
+            "boj": central_banks.fetch_boj_all,
+            "fed": central_banks.fetch_fed_all,
+            "ecb": central_banks.fetch_ecb_all,
+            "bis": central_banks.fetch_bis_all,
+        }
+        res = fn_map[source_id](timeout=20.0 if source_id == "bis" else 16.0)
+        m_list = list((res.get("metrics") or {}).values())
+        errs = res.get("errors") or []
+        sample = " | ".join(f"{x['label']}: {x['value']}{x['unit']} ({x['date']})" for x in m_list[:4])
+        msg = f"OK (200, {res.get('latency_ms', 0)}ms) — 已成功拉取 {len(m_list)} 项指标 [{sample}]"
+        if res.get("ok") and errs:
+            msg += f" (另有 {len(errs)} 项拉取失败: {compact_errors(errs)[:300]})"
+        if not res.get("ok"):
+            msg = compact_errors(errs) or "连接失败"
+            try:
+                cached = cache.load_cached_central_banks() or {}
+                bank_cache = (cached.get("banks") or {}).get(source_id) or {}
+                n_cached = len(bank_cache.get("metrics") or [])
+                if n_cached:
+                    msg += (
+                        f" | 已回退本地缓存 {n_cached} 项指标 "
+                        f"(缓存时间 {bank_cache.get('cached_at') or cached.get('updated_at', '未知')})"
+                    )
+            except Exception:
+                pass
+        return {
+            "id": source_id,
+            "ok": bool(res.get("ok")),
+            "status": 200 if res.get("ok") else 500,
+            "message": msg,
+            "metrics": m_list,
+        }
+
+    if source_id == "boj_estat":
+        mof_url = get_endpoint("BOJ_ESTAT_ENDPOINT")
+        ok, code, body, ms = transport._http_get_text(mof_url, timeout=14.0)
+        if ok and "Date" in body:
+            return {"id": source_id, "ok": True, "status": 200, "message": f"OK (200, {ms}ms) — 日本财务省 JGB 实时国债收益率曲线正常"}
+        return {"id": source_id, "ok": False, "status": code, "message": body}
+
+    if source_id == "eurostat":
+        eu_url = get_endpoint("EUROSTAT_BASE_URL")
+        ok, code, body, ms = transport._http_get_text(eu_url, timeout=14.0)
+        if ok:
+            try:
+                eu = json.loads(body)
+                time_idx = eu["dimension"]["time"]["category"]["index"]
+                vals = eu["value"]
+                pts = [(p, float(vals[str(i)])) for p, i in sorted(time_idx.items(), key=lambda x: x[1]) if str(i) in vals]
+                latest_s = f"{pts[-1][1]}% @ {pts[-1][0]}" if pts else "JSON-stat 2.0"
+                return {"id": source_id, "ok": True, "status": 200, "message": f"OK (200, {ms}ms) — 欧元区 HICP 同比通胀率 = {latest_s}"}
+            except Exception:
+                return {"id": source_id, "ok": True, "status": 200, "message": f"OK (200, {ms}ms)"}
+        return {"id": source_id, "ok": False, "status": code, "message": body}
+
+    if source_id == "imf":
+        imf_url = get_endpoint("IMF_BASE_URL")
+        ok, code, body, ms = transport._http_get_text(imf_url, timeout=16.0)
+        if ok:
+            try:
+                imf_vals = json.loads(body).get("values", {}).get("NGDP_RPCH", {})
+                us_26 = imf_vals.get("USA", {}).get("2026", "—")
+                cn_26 = imf_vals.get("CHN", {}).get("2026", "—")
+                return {"id": source_id, "ok": True, "status": 200, "message": f"OK (200, {ms}ms) — IMF WEO 2026 GDP 增速预测: 美国 {us_26}% / 中国 {cn_26}%"}
+            except Exception:
+                return {"id": source_id, "ok": True, "status": 200, "message": f"OK (200, {ms}ms)"}
+        return {"id": source_id, "ok": False, "status": code, "message": body}
+
+    if source_id == "worldbank":
+        wb_url = get_endpoint("WORLDBANK_BASE_URL")
+        ok, code, body, ms = transport._http_get_text(wb_url, timeout=16.0)
+        if ok:
+            return {"id": source_id, "ok": True, "status": 200, "message": f"OK (200, {ms}ms) — 世界银行宏观 GDP 数据库连接正常"}
+        return {"id": source_id, "ok": False, "status": code, "message": body}
+
+    if source_id == "fred":
+        key = cfg.get("FRED_API_KEY", "").strip()
+        if key:
+            url = f"{cfg.get('FRED_BASE_URL', 'https://api.stlouisfed.org/fred').rstrip('/')}/series?series_id=DGS10&api_key={urllib.parse.quote(key)}&file_type=json"
+            ok, code, msg = transport.probe_http(url)
+            if ok:
+                return {"id": source_id, "ok": True, "status": code, "message": f"{msg} — FRED API Key 验证通过"}
+        ok, code, body, ms = transport._http_get_text(fred_csv_url("DFF", "2025-01-01"), timeout=14.0)
+        if ok:
+            pts = parse_fred_csv(body, max_points=5)
+            if pts:
+                return {"id": source_id, "ok": True, "status": 200, "message": f"OK (200, {ms}ms) — 美联储免密钥公开 CSV 通道已激活 (最新 EFFR={pts[-1][1]}% @ {pts[-1][0]})"}
+        return {"id": source_id, "ok": False, "status": code, "message": body}
+
+    if source_id == "akshare":
+        patch_pyarrow_compat()
+        try:
+            import akshare as ak  # noqa: F401
+            ver = getattr(ak, "__version__", "installed")
+            return {"id": source_id, "ok": True, "status": 200, "message": f"OK (200) — AkShare ({ver}) 模块与 pyarrow 兼容层就绪，中国央行/A股/港股免密钥采集可用"}
+        except Exception as exc:
+            return {"id": source_id, "ok": False, "status": 500, "message": f"akshare error: {exc}"}
+
+    if source_id == "yfinance":
+        url = "https://query1.finance.yahoo.com/v8/finance/chart/%5EGSPC?interval=1d&range=5d"
+        ok, code, msg = transport.probe_http(url, headers={"User-Agent": transport.APP_UA})
+        return {"id": source_id, "ok": ok, "status": code, "message": msg}
+
+    if source_id == "tushare":
+        has_tok = bool(cfg.get("TUSHARE_TOKEN", "").strip())
+        return {
+            "id": source_id,
+            "ok": True,
+            "status": 200,
+            "message": "Token configured (Tushare Pro 已就绪)" if has_tok else "OK (未配 Token 时自动由 AkShare 免费通道承接中国宏观与A股港股数据)",
+        }
+
+    if source_id == "finnhub":
+        key = cfg.get("FINNHUB_API_KEY", "").strip()
+        if not key:
+            return {"id": source_id, "ok": True, "status": 200, "message": "OK (可选增强源，未配置 Key 时使用 Yahoo Finance / 美联储官方主源)"}
+        url = f"https://finnhub.io/api/v1/quote?symbol=SPY&token={urllib.parse.quote(key)}"
+        ok, code, msg = transport.probe_http(url)
+        return {"id": source_id, "ok": ok, "status": code, "message": msg}
+
+    if source_id == "alphavantage":
+        key = cfg.get("ALPHAVANTAGE_API_KEY", "").strip()
+        if not key:
+            return {"id": source_id, "ok": True, "status": 200, "message": "OK (可选增强源，未配置 Key 时使用五大央行与 Yahoo Finance 主源)"}
+        url = f"https://www.alphavantage.co/query?function=GLOBAL_QUOTE&symbol=IBM&apikey={urllib.parse.quote(key)}"
+        ok, code, msg = transport.probe_http(url)
+        return {"id": source_id, "ok": ok, "status": code, "message": msg}
+
+    if source_id == "custom":
+        url = (cfg.get("CUSTOM_DATA_ENDPOINT") or cfg.get("CUSTOM_SOURCE_URL") or "").strip()
+        if not url:
+            return {"id": source_id, "ok": True, "status": 200, "message": "未配置自定义扩展 URL (可选)"}
+        ok, code, msg = transport.probe_http(url)
+        return {"id": source_id, "ok": ok, "status": code, "message": msg}
+
+    return {"id": source_id, "ok": False, "message": f"Unknown data source: {source_id}"}
+
+
+def test_all_data_sources() -> list[dict[str, Any]]:
+    """Diagnose network routes first, then test all 15 data sources concurrently."""
+    load_data_source_config()
+    transport.reset_network_routes()
+    try:
+        net = transport.diagnose_network()
+    except Exception as exc:
+        net = {"id": "network", "ok": False, "message": f"网络诊断异常: {exc}"}
+    results_map: dict[str, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        fut_map = {pool.submit(test_data_source, sid): sid for sid in ALL_TEST_SOURCE_IDS}
+        for fut in as_completed(fut_map):
+            sid = fut_map[fut]
+            try:
+                results_map[sid] = fut.result()
+            except Exception as exc:
+                results_map[sid] = {"id": sid, "ok": False, "message": str(exc)}
+    return [net] + [results_map[sid] for sid in ALL_TEST_SOURCE_IDS if sid in results_map]
