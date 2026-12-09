@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -76,8 +77,11 @@ class SettingsPage(QWidget):
         b_save_llm.clicked.connect(self._save_llm_config)
         b_test_llm = QPushButton("测试模型连接")
         b_test_llm.clicked.connect(self._test_llm_conn)
+        b_list_models = QPushButton("📋 读取可用模型 (/models)")
+        b_list_models.clicked.connect(self._discover_remote_models)
         btn_row.addWidget(b_save_llm)
         btn_row.addWidget(b_test_llm)
+        btn_row.addWidget(b_list_models)
         btn_row.addStretch()
         fl.addRow(btn_row)
         lay.addWidget(card_llm)
@@ -187,7 +191,46 @@ class SettingsPage(QWidget):
             except Exception as exc:
                 self.model_upd_log.appendPlainText(f"保存配置失败: {exc}")
                 return
-        self.model_upd_log.appendPlainText(f"模型配置已保存: {cfg['provider']} / {cfg['model']}")
+        self.model_upd_log.appendPlainText(
+            f"✅ 模型配置已保存并同步至 .env (供 AI 解读与周报生成器共享): {cfg['provider']} / {cfg['model']}"
+        )
+
+    def _discover_remote_models(self) -> None:
+        cfg = self.collect_llm_cfg()
+        llm_providers = get_llm_providers()
+        self.model_upd_log.appendPlainText(f"正在请求 {cfg.get('base_url')}/models 获取可用模型列表...")
+
+        def _job() -> str:
+            if llm_providers and hasattr(llm_providers, "list_remote_models"):
+                models = llm_providers.list_remote_models(cfg, timeout=12)
+                return json.dumps(models, ensure_ascii=False)
+            return "[]"
+
+        def _done(out: str, err: str | None) -> None:
+            if err:
+                self.model_upd_log.appendPlainText(f"❌ 获取模型列表失败: {err}")
+                return
+            try:
+                models = json.loads(out)
+            except Exception:
+                models = []
+            if not models:
+                self.model_upd_log.appendPlainText("⚠️ 未从 /models 返回模型列表（部分云端接口不公开 /models，可手动填写模型名）。")
+                return
+            self.model_upd_log.appendPlainText(f"✅ 发现 {len(models)} 个可用模型: {', '.join(models[:20])}")
+            chosen, ok = QInputDialog.getItem(
+                self,
+                "选择服务端模型",
+                "从 /models 接口发现以下模型，双击或确认以填入：",
+                [str(m) for m in models],
+                0,
+                False,
+            )
+            if ok and chosen:
+                self.ed_model_name.setText(chosen)
+                self.model_upd_log.appendPlainText(f"已选择模型: {chosen}（点击「保存模型配置」即可持久化）")
+
+        self.ctx.run_bg("读取可用模型", _job, _done)
 
     def _test_llm_conn(self) -> None:
         cfg = self.collect_llm_cfg()
@@ -253,8 +296,8 @@ class SettingsPage(QWidget):
         def _job() -> str:
             if updater and hasattr(updater, "check_for_updates"):
                 return json.dumps(updater.check_for_updates(timeout=12), ensure_ascii=False)
-            p = run_subprocess(py_cmd("updater.py", "--check"), timeout=60)
-            return p.stdout or p.stderr or f"当前版本已是 v{app_ver}"
+            p = run_subprocess(py_cmd("updater.py", "--check"), timeout=60.0)
+            return p.output or f"当前版本已是 v{app_ver}"
 
         def _done(out: str, err: str | None) -> None:
             if err:

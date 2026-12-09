@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ia_desktop.ui.bridge import get_workbench_data, py_cmd, read_json, run_subprocess
+from ia_desktop.ui.bridge import format_cli_output, get_workbench_data, py_cmd, read_json, run_subprocess
 from ia_desktop.ui.pages.base import AppContext
 from ia_desktop.ui.widgets import make_table
 
@@ -37,7 +37,7 @@ class ViewsPage(QWidget):
         hdr = QHBoxLayout()
         title = QLabel("🏛️ 机构观点与交叉验证 (schema v1.1)")
         title.setStyleSheet("font-size: 18px; font-weight: bold; color: #F8FAFC;")
-        btn_verify = QPushButton("一键运行 view_verifier.py (零 AI 确定性验证)")
+        btn_verify = QPushButton("一键运行 view_verifier.py (验证当前选中观点)")
         btn_verify.setObjectName("SuccessBtn")
         btn_verify.clicked.connect(self._run_view_verifier)
         btn_ref = QPushButton("刷新观点矩阵")
@@ -48,16 +48,16 @@ class ViewsPage(QWidget):
         hdr.addWidget(btn_ref)
         lay.addLayout(hdr)
 
-        tabs = QTabWidget()
+        self.tabs = QTabWidget()
         self.tbl_views_matrix = make_table(["机构", "主题/资产", "观点方向", "来源类型", "置信/可信度 (view_plausibility)", "更新时间"])
         self.tbl_views_matrix.cellClicked.connect(self._on_view_row_clicked)
         self.txt_view_detail = QPlainTextEdit()
         self.txt_view_detail.setReadOnly(True)
         self.tbl_verifier = make_table(["断言/观点", "验证指标", "实测数据", "确定性判定", "view_plausibility"])
-        tabs.addTab(self.tbl_views_matrix, "schema v1.1 机构观点矩阵")
-        tabs.addTab(self.txt_view_detail, "机构观点详情 (🏛️ 机构明示 vs 🤖 AI 推导)")
-        tabs.addTab(self.tbl_verifier, "确定性验证证据表 (scripts/view_verifier.py)")
-        lay.addWidget(tabs, 1)
+        self.tabs.addTab(self.tbl_views_matrix, "schema v1.1 机构观点矩阵")
+        self.tabs.addTab(self.txt_view_detail, "机构观点详情 (🏛️ 机构明示 vs 🤖 AI 推导)")
+        self.tabs.addTab(self.tbl_verifier, "确定性验证证据表 (scripts/view_verifier.py)")
+        lay.addWidget(self.tabs, 1)
 
     def load_data(self) -> None:
         workbench_data = get_workbench_data()
@@ -105,24 +105,65 @@ class ViewsPage(QWidget):
             v = self._views_cache[row]
             self.txt_view_detail.setPlainText(json.dumps(v.get("raw") or v, ensure_ascii=False, indent=2))
 
+    def _populate_verifier_table(self, raw_out: str) -> int:
+        """Extract verifier claim rows from JSON stdout (if present) and populate ``tbl_verifier``."""
+        start, end = raw_out.find("{"), raw_out.rfind("}")
+        if start == -1 or end <= start:
+            return 0
+        try:
+            doc = json.loads(raw_out[start : end + 1])
+        except Exception:
+            return 0
+        claims = (
+            doc.get("claims")
+            or doc.get("results")
+            or (doc.get("data") or {}).get("claims")
+            or (doc.get("data") or {}).get("results")
+            or []
+        )
+        if not isinstance(claims, list) or not claims:
+            return 0
+        self.tbl_verifier.setRowCount(len(claims))
+        for r, c_item in enumerate(claims):
+            if not isinstance(c_item, dict):
+                continue
+            vals = [
+                c_item.get("claim") or c_item.get("statement") or c_item.get("text") or "",
+                c_item.get("metric_id") or c_item.get("metric") or "",
+                c_item.get("observed") or c_item.get("actual") or c_item.get("value") or "",
+                c_item.get("verdict") or c_item.get("status") or "",
+                c_item.get("plausibility") or c_item.get("view_plausibility") or "",
+            ]
+            for c, val in enumerate(vals):
+                self.tbl_verifier.setItem(r, c, QTableWidgetItem(str(val)))
+        return len(claims)
+
     def _run_view_verifier(self) -> None:
-        # Capture view_id on the UI thread before dispatching the background worker.
+        # Capture currently selected view_id on the UI thread before spawning worker.
         vid = ""
+        cur_row = self.tbl_views_matrix.currentRow()
         if self._views_cache:
-            cand = str(self._views_cache[0].get("view_id", ""))
+            pick_idx = cur_row if 0 <= cur_row < len(self._views_cache) else 0
+            cand = str(self._views_cache[pick_idx].get("view_id", ""))
             if cand.startswith("VIEW-"):
                 vid = cand
 
         def _job() -> str:
             if vid:
-                p = run_subprocess(py_cmd("scripts/view_verifier.py", vid, "--mode", "all"), timeout=180)
-                return p.stdout or p.stderr
-            p = run_subprocess(py_cmd("ia_cli.py", "views", "list"), timeout=120)
-            return p.stdout or p.stderr
+                res = run_subprocess(py_cmd("scripts/view_verifier.py", vid, "--mode", "all"), timeout=180.0)
+                return res.output
+            res = run_subprocess(py_cmd("ia_cli.py", "views", "list"), timeout=120.0)
+            return res.output
 
         def _done(out: str, err: str | None) -> None:
+            if err:
+                self.txt_view_detail.setPlainText(f"执行失败: {err}")
+                self.tabs.setCurrentIndex(1)
+                return
+            n_rows = self._populate_verifier_table(out or "")
             self.txt_view_detail.setPlainText(
-                f"执行失败: {err}" if err else (out or "验证完成（本地无 VIEW-* 机构档案时请先导入机构观点 JSON）")
+                format_cli_output(out) or "验证完成（本地无 VIEW-* 机构档案时请先导入机构观点 JSON）"
             )
+            self.tabs.setCurrentIndex(2 if n_rows > 0 else 1)
 
         self.ctx.run_bg("view_verifier", _job, _done)

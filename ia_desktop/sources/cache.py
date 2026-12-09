@@ -29,8 +29,11 @@ fetch_bis_all = central_banks.fetch_bis_all
 def sync_central_banks_to_daily_channels(payload: dict[str, Any]) -> None:
     """Sync Japan JGB / BOJ policy rates into ``data/daily/japan_YYYYMMDD.json`` for upstream scripts."""
     try:
-        daily_dir = BASE_DIR / "data" / "daily"
-        daily_dir.mkdir(parents=True, exist_ok=True)
+        target_dirs = [BASE_DIR / "data" / "daily"]
+        if BASE_DIR == paths.BASE_DIR:
+            eng_daily = paths.engine_data_daily_dir()
+            if eng_daily not in target_dirs:
+                target_dirs.insert(0, eng_daily)
         today_ymd = datetime.now().strftime("%Y%m%d")
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         raw_metrics = payload.get("metrics_by_id") or payload.get("metrics") or {}
@@ -39,36 +42,39 @@ def sync_central_banks_to_daily_channels(payload: dict[str, Any]) -> None:
         else:
             metrics = raw_metrics
 
-        japan_file = daily_dir / f"japan_{today_ymd}.json"
-        if not japan_file.is_file():
-            jgb2 = metrics.get("BOJ_JGB_2Y")
-            jgb5 = metrics.get("BOJ_JGB_5Y")
-            jgb10 = metrics.get("BOJ_JGB_10Y")
-            boj_rate = metrics.get("BOJ_CALL_RATE")
-            if jgb10 or boj_rate:
-                jp_data: dict[str, Any] = {}
-                jp_obs: dict[str, str] = {}
-                jp_series: dict[str, Any] = {}
-                for key, m_item in [("JGB2Y", jgb2), ("JGB5Y", jgb5), ("JGB10Y", jgb10), ("JP_POLICY_RATE", boj_rate)]:
-                    if m_item and m_item.get("value") is not None:
-                        jp_data[key] = float(m_item["value"])
-                        jp_obs[key] = str(m_item.get("date", ""))
-                        s_dates = m_item.get("dates") or []
-                        s_vals = m_item.get("series") or []
-                        if s_dates and s_vals:
-                            jp_series[key] = {"dates": s_dates, "values": s_vals}
-                japan_doc = {
-                    "date": today_ymd,
-                    "data": jp_data,
-                    "observations": jp_obs,
-                    "series": jp_series,
-                    "fetched_at": now_iso,
-                    "alerts": [],
-                    "sources_status": {
-                        "MOF_JGBCME": {"status": "EXACT" if jgb10 else "READ_FAIL", "retrieved_at": now_iso},
-                        "FRED_POLICY": {"status": "EXACT" if boj_rate else "READ_FAIL", "retrieved_at": now_iso},
-                    },
-                }
+        jgb2 = metrics.get("BOJ_JGB_2Y")
+        jgb5 = metrics.get("BOJ_JGB_5Y")
+        jgb10 = metrics.get("BOJ_JGB_10Y")
+        boj_rate = metrics.get("BOJ_CALL_RATE")
+        if not (jgb10 or boj_rate):
+            return
+        jp_data: dict[str, Any] = {}
+        jp_obs: dict[str, str] = {}
+        jp_series: dict[str, Any] = {}
+        for key, m_item in [("JGB2Y", jgb2), ("JGB5Y", jgb5), ("JGB10Y", jgb10), ("JP_POLICY_RATE", boj_rate)]:
+            if m_item and m_item.get("value") is not None:
+                jp_data[key] = float(m_item["value"])
+                jp_obs[key] = str(m_item.get("date", ""))
+                s_dates = m_item.get("dates") or []
+                s_vals = m_item.get("series") or []
+                if s_dates and s_vals:
+                    jp_series[key] = {"dates": s_dates, "values": s_vals}
+        japan_doc = {
+            "date": today_ymd,
+            "data": jp_data,
+            "observations": jp_obs,
+            "series": jp_series,
+            "fetched_at": now_iso,
+            "alerts": [],
+            "sources_status": {
+                "MOF_JGBCME": {"status": "EXACT" if jgb10 else "READ_FAIL", "retrieved_at": now_iso},
+                "FRED_POLICY": {"status": "EXACT" if boj_rate else "READ_FAIL", "retrieved_at": now_iso},
+            },
+        }
+        for daily_dir in paths.unique_paths(*target_dirs):
+            daily_dir.mkdir(parents=True, exist_ok=True)
+            japan_file = daily_dir / f"japan_{today_ymd}.json"
+            if not japan_file.is_file():
                 atomic_write_json(japan_file, japan_doc)
     except Exception:
         pass

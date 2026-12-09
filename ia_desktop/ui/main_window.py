@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMenu,
+    QPushButton,
     QStackedWidget,
     QSystemTrayIcon,
     QVBoxLayout,
@@ -41,7 +42,7 @@ WorkerSignals, TaskRunner = build_qt_task_classes()
 
 NAV_ITEMS: tuple[str, ...] = (
     "🌍 全球宏观全景",
-    "📈 边际变化・对比・类比",
+    "🚀 15步周报与投研分析",
     "🕸️ 全球金融传导地图",
     "🏛️ 机构观点与交叉验证",
     "📜 独立研究与专题档案",
@@ -63,7 +64,15 @@ class InvestmentAgentWindow(QMainWindow):
         self.signals = WorkerSignals()
         self.status_badge = QLabel("● 就绪")
         self.status_badge.setStyleSheet("color: #10B981; font-size: 12px; padding: 6px; background: transparent;")
-        self.task_runner = TaskRunner(self.signals, self._set_status)
+        self.btn_global_stop = QPushButton("⏹ 停止运行中任务")
+        self.btn_global_stop.setObjectName("DangerBtn")
+        self.btn_global_stop.setVisible(False)
+        self.task_runner = TaskRunner(
+            self.signals,
+            self._set_status,
+            on_active_changed=self._on_active_tasks_changed,
+        )
+        self.btn_global_stop.clicked.connect(self._cancel_all_tasks)
         self._loaded_tabs: set[int] = set()
         self.tray_icon: QSystemTrayIcon | None = None
         self._force_quit = False
@@ -72,8 +81,11 @@ class InvestmentAgentWindow(QMainWindow):
             app_version=self.app_version,
             signals=self.signals,
             run_bg=self.task_runner.submit,
+            cancel_all_tasks=self._cancel_all_tasks,
             set_status=self._set_status,
+            navigate_to=self._navigate_to,
             refresh_macro=lambda: self.macro_page.load_data(),
+            start_weekly_pipeline=self._start_weekly_pipeline,
             collect_llm_cfg=lambda: self.settings_page.collect_llm_cfg(),
             toggle_auto_update_timer=self._toggle_auto_update_timer,
             notify_tray=self._notify_tray,
@@ -111,7 +123,11 @@ class InvestmentAgentWindow(QMainWindow):
 
         self.signals.chunk_signal.connect(self.analysis_page.append_ai_chunk)
         self.signals.progress_signal.connect(self.sources_page.on_progress)
+        self.signals.source_log_signal.connect(self.sources_page.append_log)
         self.signals.update_signal.connect(self.settings_page.on_startup_update_checked)
+        self.signals.pipeline_log_signal.connect(self.analysis_page.append_pipeline_log)
+        self.signals.pipeline_step_signal.connect(self.analysis_page.on_pipeline_step_update)
+        self.signals.pipeline_progress_signal.connect(self.analysis_page.on_pipeline_progress)
 
         self.nav_list.currentRowChanged.connect(self._on_tab_changed)
         QTimer.singleShot(120, self._initial_load)
@@ -152,8 +168,29 @@ class InvestmentAgentWindow(QMainWindow):
             self.nav_list.addItem(QListWidgetItem(item))
         self.nav_list.setCurrentRow(0)
         sb_lay.addWidget(self.nav_list, 1)
+        sb_lay.addWidget(self.btn_global_stop)
         sb_lay.addWidget(self.status_badge)
         return sidebar
+
+    def _on_active_tasks_changed(self, count: int) -> None:
+        self.btn_global_stop.setVisible(count > 0)
+        if count > 0:
+            self.btn_global_stop.setText(f"⏹ 停止运行中任务 ({count})")
+
+    def _cancel_all_tasks(self) -> int:
+        return self.task_runner.cancel_all()
+
+    def _navigate_to(self, idx: int) -> None:
+        if 0 <= idx < self.nav_list.count():
+            self.nav_list.setCurrentRow(idx)
+
+    def _start_weekly_pipeline(
+        self,
+        mode: str | None = None,
+        generate_report: bool | None = None,
+    ) -> None:
+        self._navigate_to(1)
+        self.analysis_page.start_weekly_pipeline(mode=mode, generate_report=generate_report)
 
     def _set_status(self, text: str, color: str = "#10B981") -> None:
         self.status_badge.setText(text)
@@ -169,6 +206,7 @@ class InvestmentAgentWindow(QMainWindow):
             self._loaded_tabs.add(idx)
             loaders = {
                 0: self.macro_page.load_data,
+                1: self.analysis_page.refresh_weekly_reports,
                 2: self.transmission_page.load_data,
                 3: self.views_page.load_data,
                 4: self.qb_page.load_data,
@@ -195,11 +233,14 @@ class InvestmentAgentWindow(QMainWindow):
             tray_menu = QMenu(self)
             act_show = QAction("显示主窗口", self)
             act_show.triggered.connect(self._show_from_tray)
-            act_update = QAction("立即增量更新数据", self)
+            act_pipe = QAction("🚀 运行 15 步周报管线", self)
+            act_pipe.triggered.connect(lambda: (self._show_from_tray(), self._start_weekly_pipeline(mode="parallel")))
+            act_update = QAction("⚡ 立即增量更新数据", self)
             act_update.triggered.connect(self.sources_page.run_macro_update_with_progress)
             act_quit = QAction("退出程序", self)
             act_quit.triggered.connect(self._quit_from_tray)
             tray_menu.addAction(act_show)
+            tray_menu.addAction(act_pipe)
             tray_menu.addAction(act_update)
             tray_menu.addSeparator()
             tray_menu.addAction(act_quit)
@@ -229,6 +270,7 @@ class InvestmentAgentWindow(QMainWindow):
 
     def _quit_from_tray(self) -> None:
         self._force_quit = True
+        self._cancel_all_tasks()
         if self.tray_icon is not None:
             self.tray_icon.hide()
         QApplication.quit()
@@ -243,6 +285,7 @@ class InvestmentAgentWindow(QMainWindow):
             self.hide()
             self._notify_tray("Investment Agent", "程序已最小化到系统托盘，双击图标可恢复窗口。", 2500)
             return
+        self._cancel_all_tasks()
         super().closeEvent(event)
 
 

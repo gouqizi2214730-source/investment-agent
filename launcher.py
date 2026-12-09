@@ -9,6 +9,7 @@ import traceback
 from pathlib import Path
 
 from ia_desktop.core.compat import install_runtime_patches
+from ia_desktop.core.paths import app_base_dir
 
 BASE_DIR = install_runtime_patches()
 
@@ -25,10 +26,13 @@ def _start_api(port: int) -> None:
 
 def _run_script(script_rel: str, script_args: list[str]) -> int:
     p_in = Path(script_rel)
+    exe_base = app_base_dir()
     candidates = [p_in] if p_in.is_absolute() else []
     candidates.extend([
         BASE_DIR / script_rel,
         BASE_DIR / "scripts" / p_in.name,
+        exe_base / script_rel,
+        exe_base / "scripts" / p_in.name,
         Path.cwd() / script_rel,
         Path.cwd() / "scripts" / p_in.name,
     ])
@@ -63,12 +67,14 @@ def _run_self_test() -> int:
             "gui_app",
             "workbench_data",
             "ia_desktop.core.config",
+            "ia_desktop.core.process",
             "ia_desktop.core.storage",
             "ia_desktop.llm.client",
             "ia_desktop.llm.server",
             "ia_desktop.net.http_client",
             "ia_desktop.net.transport",
             "ia_desktop.sources.central_banks",
+            "ia_desktop.sources.pipeline",
             "ia_desktop.ui.main_window",
             "ia_desktop.update.manager",
             "yfinance",

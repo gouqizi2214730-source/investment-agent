@@ -1,13 +1,13 @@
-"""Incremental macro update orchestrator combining central banks, upstream collectors, and snapshot build."""
+"""Incremental macro update orchestrator combining central banks, streaming upstream collectors, and snapshot build."""
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
-from typing import Any
+import threading
+from typing import Any, Callable
 
 from ia_desktop.core import config as cfg_mod
-from ia_desktop.net.transport import active_proxy_for_subprocesses
+from ia_desktop.core.paths import engine_root_dir
+from ia_desktop.core.process import build_script_command, run_streaming_process
+from ia_desktop.net import transport
 from ia_desktop.sources.cache import fetch_all_central_banks
 
 _SCRIPT_GROUPS: dict[str, list[tuple[str, str]]] = {
@@ -39,8 +39,14 @@ _SCRIPT_GROUPS: dict[str, list[tuple[str, str]]] = {
 }
 
 
-def run_macro_update_with_progress(group: str = "all", progress_cb: Any = None) -> str:
-    """Run central-bank refresh + selected upstream collector scripts + snapshot builder with progress callbacks."""
+def run_macro_update_with_progress(
+    group: str = "all",
+    progress_cb: Any = None,
+    *,
+    on_line: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> str:
+    """Run central-bank refresh + selected upstream collector scripts + snapshot builder with streaming & cancellation."""
     logs: list[str] = []
 
     def _emit(pct: int, msg: str) -> None:
@@ -51,77 +57,71 @@ def run_macro_update_with_progress(group: str = "all", progress_cb: Any = None) 
             except Exception:
                 pass
 
+    def _is_cancelled() -> bool:
+        return cancel_event is not None and cancel_event.is_set()
+
+    cfg_mod.load_data_source_config()
+    if not transport.route_for_host("fred.stlouisfed.org"):
+        try:
+            transport.diagnose_network(timeout=6.0)
+        except Exception:
+            pass
+
     _emit(10, "正在并发拉取五大央行 (HKMA / BOJ / Fed / ECB / BIS / IMF / Eurostat) 全维度实时数据...")
     cb_payload = fetch_all_central_banks(force=True)
     m_cnt = len(cb_payload.get("metrics") or [])
     _emit(35, f"五大央行与国际组织数据同步完成，共获取 {m_cnt} 项实时指标并写入本地缓存。")
 
-    if group == "central_banks":
-        _emit(100, f"五大央行全维度数据更新完成 ({m_cnt} 项指标)。")
+    if group == "central_banks" or _is_cancelled():
+        _emit(100, "已取消" if _is_cancelled() else f"五大央行全维度数据更新完成 ({m_cnt} 项指标)。")
         return "\n".join(logs)
 
-    base_dir = cfg_mod.BASE_DIR
+    root = engine_root_dir()
     selected = _SCRIPT_GROUPS.get(group, _SCRIPT_GROUPS["all"])
-    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
-    active_proxy, bypass_sys_proxy = active_proxy_for_subprocesses()
     total_s = len(selected)
     for idx, (label, rel_script) in enumerate(selected, start=1):
+        if _is_cancelled():
+            _emit(100, "增量更新已取消。")
+            return "\n".join(logs)
         pct = 35 + int(idx * 50 / max(1, total_s))
         _emit(pct, f"正在执行 {label} ({rel_script})...")
-        cmd = (
-            [sys.executable, "--mode", "script", rel_script]
-            if getattr(sys, "frozen", False)
-            else [sys.executable, str(base_dir / rel_script)]
+        cmd = build_script_command(rel_script, root=root)
+        res = run_streaming_process(
+            cmd,
+            cwd=root,
+            timeout=180.0,
+            domestic_only="china_market_collector" in rel_script,
+            on_line=on_line,
+            cancel_event=cancel_event,
         )
-        child_env = os.environ.copy()
-        if "china_market_collector" not in rel_script:
-            if active_proxy and active_proxy.startswith("http"):
-                child_env["HTTP_PROXY"] = active_proxy
-                child_env["HTTPS_PROXY"] = active_proxy
-                child_env["YF_PROXY"] = active_proxy
-                child_env.pop("NO_PROXY", None)
-                child_env.pop("no_proxy", None)
-            elif bypass_sys_proxy:
-                for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
-                    child_env.pop(k, None)
-                child_env["NO_PROXY"] = "*"
-                child_env["no_proxy"] = "*"
-        try:
-            p = subprocess.run(
-                cmd,
-                cwd=str(base_dir),
-                env=child_env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=180,
-                creationflags=no_win,
-            )
-            status_tag = "成功" if p.returncode == 0 else f"返回码 {p.returncode}"
-            logs.append(f"  ↳ {label}: {status_tag}")
-        except Exception as exc:
-            logs.append(f"  ↳ {label} 异常: {exc}")
+        if res.cancelled:
+            logs.append(f"  ↳ {label}: 已取消")
+            _emit(100, "增量更新已取消。")
+            return "\n".join(logs)
+        if res.timed_out:
+            status_tag = f"超时 ({res.elapsed_sec:.0f}s)"
+        elif res.returncode == 0:
+            status_tag = f"成功 ({res.elapsed_sec:.1f}s)"
+        else:
+            status_tag = f"返回码 {res.returncode} ({res.elapsed_sec:.1f}s)"
+        logs.append(f"  ↳ {label}: {status_tag}")
 
     _emit(90, "正在构建/修订今日研究快照 (snapshot_builder.py)...")
-    snap_cmd = (
-        [sys.executable, "--mode", "script", "scripts/snapshot_builder.py", "--allow-revision", "--revision-reason", "desktop_incremental_update"]
-        if getattr(sys, "frozen", False)
-        else [sys.executable, str(base_dir / "scripts/snapshot_builder.py"), "--allow-revision", "--revision-reason", "desktop_incremental_update"]
+    snap_cmd = build_script_command(
+        "scripts/snapshot_builder.py",
+        "--allow-revision",
+        "--revision-reason",
+        "desktop_incremental_update",
+        root=root,
     )
-    try:
-        subprocess.run(
-            snap_cmd,
-            cwd=str(base_dir),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=120,
-            creationflags=no_win,
-        )
-    except Exception:
-        pass
+    snap_res = run_streaming_process(
+        snap_cmd,
+        cwd=root,
+        timeout=150.0,
+        on_line=on_line,
+        cancel_event=cancel_event,
+    )
+    logs.append(f"  ↳ 研究快照构建: {'成功' if snap_res.returncode == 0 else f'返回码 {snap_res.returncode}'} ({snap_res.elapsed_sec:.1f}s)")
     _emit(100, f"全量更新完成（五大央行 {m_cnt} 项指标 + 日度通道与研究快照已同步）。")
     return "\n".join(logs)
 

@@ -57,6 +57,11 @@ QPushButton:hover {
     border-color: #38BDF8;
     color: #38BDF8;
 }
+QPushButton:disabled {
+    background-color: #111827;
+    color: #475569;
+    border-color: #1E293B;
+}
 QPushButton#PrimaryBtn {
     background-color: #0284C7;
     border-color: #38BDF8;
@@ -72,6 +77,26 @@ QPushButton#SuccessBtn {
 }
 QPushButton#SuccessBtn:hover {
     background-color: #047857;
+}
+QPushButton#DangerBtn {
+    background-color: #B91C1C;
+    border-color: #F87171;
+    color: #FFFFFF;
+}
+QPushButton#DangerBtn:hover {
+    background-color: #991B1B;
+}
+QProgressBar {
+    background-color: #0F172A;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    text-align: center;
+    color: #F8FAFC;
+    min-height: 20px;
+}
+QProgressBar::chunk {
+    background-color: #0284C7;
+    border-radius: 5px;
 }
 QTabWidget::pane {
     border: 1px solid #334155;

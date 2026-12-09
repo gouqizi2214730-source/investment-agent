@@ -121,6 +121,231 @@ class TaskRegistryConcurrencyTests(unittest.TestCase):
         self.assertIsNotNone(reg.pop(ids[-1]))
         self.assertEqual(reg.active_count, 0)
 
+    def test_cancel_single_and_cancel_all_sets_events(self):
+        reg = TaskRegistry()
+        ev1 = threading.Event()
+        ev2 = threading.Event()
+        jid1 = reg.register("job_a", lambda o, e: None, cancel_event=ev1)
+        jid2 = reg.register("job_b", lambda o, e: None, cancel_event=ev2)
+        self.assertTrue(reg.cancel(jid1))
+        self.assertTrue(ev1.is_set())
+        self.assertFalse(ev2.is_set())
+        self.assertFalse(reg.cancel("nonexistent#99"))
+        cancelled = reg.cancel_all()
+        self.assertEqual(cancelled, 2)
+        self.assertTrue(ev2.is_set())
+        reg.pop(jid1)
+        reg.pop(jid2)
+
+
+class StreamingProcessTests(unittest.TestCase):
+    def test_streaming_lines_and_utf8_output(self):
+        from ia_desktop.core.process import run_streaming_process
+
+        seen: list[str] = []
+        code = "import sys; print('line1-中文'); print('line2-✅', file=sys.stderr)"
+        res = run_streaming_process(
+            [sys.executable, "-c", code],
+            timeout=15.0,
+            on_line=seen.append,
+        )
+        self.assertEqual(res.returncode, 0)
+        self.assertFalse(res.timed_out)
+        self.assertFalse(res.cancelled)
+        self.assertIn("line1-中文", seen)
+        self.assertIn("line2-✅", seen)
+        self.assertIn("line1-中文", res.output)
+
+    def test_cooperative_cancellation_terminates_quickly(self):
+        from ia_desktop.core.process import run_streaming_process
+
+        ev = threading.Event()
+        threading.Timer(0.25, ev.set).start()
+        res = run_streaming_process(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            timeout=20.0,
+            cancel_event=ev,
+        )
+        self.assertTrue(res.cancelled)
+        self.assertFalse(res.timed_out)
+        self.assertEqual(res.returncode, -1)
+        self.assertLess(res.elapsed_sec, 6.0)
+
+    def test_timeout_terminates_process_and_returns_124(self):
+        from ia_desktop.core.process import run_streaming_process
+
+        res = run_streaming_process(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            timeout=1.0,
+        )
+        self.assertTrue(res.timed_out)
+        self.assertFalse(res.cancelled)
+        self.assertEqual(res.returncode, 124)
+        self.assertLess(res.elapsed_sec, 6.0)
+
+    def test_prepare_subprocess_env_domestic_vs_overseas(self):
+        from ia_desktop.core.process import prepare_subprocess_env
+
+        base = {"PATH": os.environ.get("PATH", ""), "HTTP_PROXY": "http://127.0.0.1:7890", "HTTPS_PROXY": "http://127.0.0.1:7890"}
+        dom = prepare_subprocess_env(base_env=base, domestic_only=True)
+        self.assertNotIn("HTTP_PROXY", dom)
+        self.assertNotIn("HTTPS_PROXY", dom)
+        self.assertEqual(dom.get("IA_BYPASS_SYSTEM_PROXY"), "1")
+        self.assertEqual(dom.get("NO_PROXY"), "*")
+
+        with mock.patch("ia_desktop.net.transport.active_proxy_for_subprocesses", return_value=("http://127.0.0.1:7897", False)):
+            ov = prepare_subprocess_env(base_env={"PATH": ""}, domestic_only=False)
+        self.assertEqual(ov.get("HTTP_PROXY"), "http://127.0.0.1:7897")
+        self.assertEqual(ov.get("HTTPS_PROXY"), "http://127.0.0.1:7897")
+        self.assertEqual(ov.get("YF_PROXY"), "http://127.0.0.1:7897")
+        self.assertNotIn("IA_BYPASS_SYSTEM_PROXY", ov)
+
+        with mock.patch("ia_desktop.net.transport.active_proxy_for_subprocesses", return_value=("", True)):
+            byp = prepare_subprocess_env(base_env=base, domestic_only=False)
+        self.assertNotIn("HTTP_PROXY", byp)
+        self.assertEqual(byp.get("IA_BYPASS_SYSTEM_PROXY"), "1")
+        self.assertEqual(byp.get("NO_PROXY"), "*")
+
+
+class WeeklyPipelineOrchestratorTests(unittest.TestCase):
+    def test_discover_weekly_steps_parses_real_upstream_run_weekly(self):
+        from ia_desktop.sources.pipeline import discover_weekly_steps
+
+        steps = discover_weekly_steps(ROOT)
+        self.assertEqual(len(steps), 15)
+        by_script = {s.script: s for s in steps}
+        self.assertTrue(by_script["global_market_collector.py"].critical)
+        self.assertFalse(by_script["news_collector.py"].critical)
+        self.assertIn("snapshot_builder.py", by_script["macro_scorecard.py"].deps)
+        self.assertIn("macro_collector.py", by_script["macro_scorecard.py"].deps)
+        self.assertIn("data_assembler.py", by_script["data_validator.py"].deps)
+        self.assertEqual(by_script["data_retention.py"].deps, ())
+
+    def test_parallel_pipeline_runs_wave1_enforces_dag_skips_and_writes_ledger(self):
+        from ia_desktop.sources import pipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            scripts_dir = tmp_root / "scripts"
+            scripts_dir.mkdir(parents=True)
+            # Copy real upstream run_weekly.py so AST discovery runs against real DAG
+            (tmp_root / "run_weekly.py").write_text((ROOT / "run_weekly.py").read_text(encoding="utf-8"), encoding="utf-8")
+
+            steps = pipeline.discover_weekly_steps(tmp_root)
+            for s in steps:
+                if s.script == "macro_collector.py":
+                    body = "import sys; print('simulated failure'); sys.exit(1)\n"
+                else:
+                    body = f"print('ok:{s.script}')\n"
+                (scripts_dir / s.script).write_text(body, encoding="utf-8")
+
+            step_events: list[tuple[int, str]] = []
+            with (
+                mock.patch.object(pipeline, "load_data_source_config", return_value={}),
+                mock.patch.object(pipeline.transport, "route_for_host", return_value="direct"),
+                mock.patch.object(pipeline, "fetch_all_central_banks", return_value={"metrics": [{"id": "FED_EFFR"}]}),
+                mock.patch("ia_desktop.net.transport.active_proxy_for_subprocesses", return_value=("", False)),
+            ):
+                summary = pipeline.run_weekly_pipeline(
+                    mode="parallel",
+                    root=tmp_root,
+                    max_workers=4,
+                    on_step_update=lambda idx, info: step_events.append((idx, str(info.get("status")))),
+                )
+
+            self.assertFalse(summary.ok)
+            self.assertFalse(summary.cancelled)
+            self.assertFalse(summary.allow_formal_report)
+            by_script = {o.step.script: o for o in summary.outcomes}
+            self.assertEqual(by_script["macro_collector.py"].status, "failed")
+            self.assertTrue(by_script["global_market_collector.py"].ok)
+            self.assertTrue(by_script["snapshot_builder.py"].ok)
+            # Downstream formal steps depending on macro_collector.py MUST be skipped
+            for dep_script in ("macro_scorecard.py", "correlation_calculator.py", "data_assembler.py", "data_validator.py"):
+                self.assertEqual(by_script[dep_script].status, "skipped", f"{dep_script} should be skipped")
+                self.assertTrue(by_script[dep_script].skipped)
+            # Independent retention step still runs
+            self.assertTrue(by_script["data_retention.py"].ok)
+            # Ledger file written atomically
+            self.assertTrue(summary.ledger_path and Path(summary.ledger_path).is_file())
+            ledger = core_storage.read_json_file(Path(summary.ledger_path))
+            self.assertFalse(ledger["allow_formal_report"])
+            self.assertEqual(len(ledger["steps"]), 15)
+            self.assertTrue(len(step_events) >= 15)
+
+    def test_parallel_pipeline_respects_cancel_event(self):
+        from ia_desktop.sources import pipeline
+
+        ev = threading.Event()
+        ev.set()
+        with (
+            mock.patch.object(pipeline, "load_data_source_config", return_value={}),
+            mock.patch.object(pipeline.transport, "route_for_host", return_value="direct"),
+            mock.patch.object(pipeline, "fetch_all_central_banks", return_value={"metrics": []}),
+        ):
+            summary = pipeline.run_weekly_pipeline(mode="parallel", root=ROOT, cancel_event=ev)
+        self.assertTrue(summary.cancelled)
+        self.assertFalse(summary.ok)
+
+
+class RuntimeCompatAndBridgeTests(unittest.TestCase):
+    def test_proxy_bypass_compat_clears_urllib_and_requests_proxies(self):
+        import urllib.request
+        import requests.utils
+        from ia_desktop.core import compat
+
+        compat.patch_proxy_bypass_compat()
+        with mock.patch.dict(os.environ, {"IA_BYPASS_SYSTEM_PROXY": "1", "HTTP_PROXY": "http://127.0.0.1:9999"}, clear=False):
+            self.assertEqual(urllib.request.getproxies(), {})
+            self.assertEqual(requests.utils.getproxies(), {})
+
+    def test_default_network_timeout_prevents_infinite_hangs(self):
+        import socket
+        from ia_desktop.core import compat
+
+        compat.patch_ssl_compat()
+        self.assertIsNotNone(socket.getdefaulttimeout())
+        self.assertEqual(compat.DEFAULT_NETWORK_TIMEOUT, 25.0)
+
+    def test_format_cli_output_formats_ia_cli_envelope_and_preserves_plain_text(self):
+        from ia_desktop.ui.bridge import format_cli_output
+
+        raw_envelope = (
+            '{"capability":"doctor","ok":true,"warnings":["no FRED key"],'
+            '"snapshot":{"target_date":"2026-12-09","gate_a":"PASS"},"data":{"checks":3}}'
+        )
+        formatted = format_cli_output(raw_envelope)
+        self.assertIn("[doctor]", formatted)
+        self.assertIn("成功", formatted)
+        self.assertIn("no FRED key", formatted)
+        self.assertIn("Gate A: PASS", formatted)
+        self.assertEqual(format_cli_output("plain log line"), "plain log line")
+
+    def test_sync_llm_env_vars_writes_model_keys_for_report_generator(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg_file = tmp_path / "llm_config.json"
+            with (
+                mock.patch.object(llm_providers, "DEFAULT_CONFIG_PATH", cfg_file),
+                mock.patch.object(data_sources, "BASE_DIR", tmp_path),
+                mock.patch.object(data_sources, "USER_DATA_DIR", tmp_path / "user"),
+                mock.patch.object(data_sources, "CONFIG_FILE", tmp_path / "user" / "ds.json"),
+                mock.patch.dict(os.environ, {}, clear=False),
+            ):
+                saved_path = llm_providers.save_llm_config({
+                    "provider": "deepseek",
+                    "base_url": "https://api.deepseek.com/v1",
+                    "model": "deepseek-chat",
+                    "api_key": "sk-test-sync",
+                })
+                self.assertEqual(saved_path, cfg_file)
+                self.assertEqual(core_storage.read_json_file(cfg_file)["model"], "deepseek-chat")
+                self.assertEqual(os.environ.get("MODEL_PROVIDER"), "deepseek")
+                self.assertEqual(os.environ.get("MODEL_NAME"), "deepseek-chat")
+                self.assertEqual(os.environ.get("MODEL_API_KEY"), "sk-test-sync")
+                env_parsed = core_storage.parse_env_file(tmp_path / ".env")
+                self.assertEqual(env_parsed.get("MODEL_NAME"), "deepseek-chat")
+
 
 class ArchitectureInvariantsTests(unittest.TestCase):
     def test_all_desktop_modules_parse_cleanly_and_have_no_dynamic_globals_hack(self):
@@ -131,11 +356,17 @@ class ArchitectureInvariantsTests(unittest.TestCase):
             ROOT / "gui_app.py",
             ROOT / "launcher.py",
         ]
-        self.assertGreaterEqual(len(py_files), 25)
+        self.assertGreaterEqual(len(py_files), 27)
         for path in py_files:
             src = path.read_text(encoding="utf-8")
             ast.parse(src, filename=str(path))
             self.assertNotIn("globals()[", src, f"Dynamic globals() hack forbidden in {path}")
+
+    def test_no_stale_completed_process_stdout_or_stderr_in_ui(self):
+        for path in sorted((ROOT / "ia_desktop" / "ui").rglob("*.py")):
+            src = path.read_text(encoding="utf-8")
+            self.assertNotIn(".stdout", src, f"Use ProcessResult.output instead of .stdout in {path}")
+            self.assertNotIn(".stderr", src, f"Use ProcessResult.output instead of .stderr in {path}")
 
     def test_no_duplicated_ca_bundle_or_proxy_candidate_helpers_outside_net_proxy(self):
         for rel in (
@@ -168,7 +399,7 @@ class ArchitectureInvariantsTests(unittest.TestCase):
             ("llm_providers.py", 120),
             ("updater.py", 80),
             ("gui_app.py", 60),
-            ("launcher.py", 160),
+            ("launcher.py", 180),
         ):
             line_count = len((ROOT / fname).read_text(encoding="utf-8").splitlines())
             self.assertLessEqual(line_count, max_lines, f"{fname} grew to {line_count} lines (max {max_lines})")

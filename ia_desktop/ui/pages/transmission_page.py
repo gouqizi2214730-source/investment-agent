@@ -15,7 +15,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ia_desktop.ui.bridge import get_data_sources, read_json
+from ia_desktop.core.paths import engine_root_dir
+from ia_desktop.ui.bridge import get_data_sources, get_workbench_data, read_json
 from ia_desktop.ui.pages.base import AppContext
 from ia_desktop.ui.widgets import make_kpi_card, make_table
 
@@ -62,7 +63,16 @@ class TransmissionPage(QWidget):
         lay.addWidget(tabs, 1)
 
     def load_data(self) -> None:
-        data = read_json("config/transmission_edges.json") or read_json("data/transmission_map.json") or {}
+        workbench_data = get_workbench_data()
+        data = None
+        if workbench_data and hasattr(workbench_data, "transmission_edges"):
+            try:
+                data = workbench_data.transmission_edges(str(engine_root_dir()))
+            except Exception:
+                data = None
+        if not isinstance(data, dict):
+            data = read_json("config/transmission_edges.json") or read_json("data/transmission_map.json") or {}
+
         all_edges = data.get("edges") or data.get("strong_edges") or []
         data_sources = get_data_sources()
         live_chains = []
@@ -78,8 +88,10 @@ class TransmissionPage(QWidget):
         zero = (data.get("near_zero_channels") or data.get("unsupported_edges") or []) + [
             e for e in all_edges if e.get("category") == "near_zero" or str(e.get("evidence_level", "")).startswith("E3")
         ]
-        self.lbl_e1.setText(f"{sum(1 for e in all_edges if str(e.get('evidence_level', e.get('evidence', ''))).startswith('E1'))} 条")
-        self.lbl_e2.setText(f"{sum(1 for e in all_edges if str(e.get('evidence_level', e.get('evidence', ''))).startswith('E2'))} 条")
+        e1_cnt = sum(1 for e in strong if str(e.get("evidence_level", e.get("evidence", ""))).startswith("E1"))
+        e2_cnt = sum(1 for e in strong if str(e.get("evidence_level", e.get("evidence", ""))).startswith("E2"))
+        self.lbl_e1.setText(f"{e1_cnt} 条")
+        self.lbl_e2.setText(f"{e2_cnt} 条")
         self.lbl_e3.setText(f"{len(zero)} 条")
 
         self.tbl_strong_edges.setRowCount(len(strong))
@@ -107,5 +119,6 @@ class TransmissionPage(QWidget):
             "structural_summary": data.get("structural_summary"),
             "mechanism_findings": data.get("mechanism_findings"),
             "evidence_grading": data.get("evidence_grading"),
+            "archive_check": data.get("archive_check"),
         }
         self.txt_trans_summary.setPlainText(json.dumps(summary_obj, ensure_ascii=False, indent=2))

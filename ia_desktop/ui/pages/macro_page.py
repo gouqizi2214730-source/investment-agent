@@ -1,4 +1,4 @@
-"""Page 0: Global Macro Overview (KPI cards, coverage matrix, filterable indicators, market trend chart)."""
+"""Page 0: Global Macro Overview (real coverage matrix, KPI cards, filterable indicators, market trend chart)."""
 from __future__ import annotations
 
 from datetime import datetime
@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ia_desktop.core.paths import BASE_DIR, ROOT_DIR
+from ia_desktop.core.paths import BASE_DIR, engine_root_dir
 from ia_desktop.ui.bridge import get_data_sources, get_workbench_data, read_json
 from ia_desktop.ui.pages.base import AppContext
 from ia_desktop.ui.widgets import TrendChartWidget, make_kpi_card, make_table
@@ -42,11 +42,15 @@ class MacroPage(QWidget):
         hdr = QHBoxLayout()
         title = QLabel("🌍 全球宏观全景")
         title.setStyleSheet("font-size: 18px; font-weight: bold; color: #F8FAFC;")
+        btn_pipe = QPushButton("🚀 运行 15 步采集管线")
+        btn_pipe.setObjectName("SuccessBtn")
+        btn_pipe.clicked.connect(lambda: self.ctx.start_weekly_pipeline(mode="parallel", generate_report=False))
         btn_ref = QPushButton("刷新宏观快照")
         btn_ref.setObjectName("PrimaryBtn")
         btn_ref.clicked.connect(self.load_data)
         hdr.addWidget(title)
         hdr.addStretch()
+        hdr.addWidget(btn_pipe)
         hdr.addWidget(btn_ref)
         lay.addLayout(hdr)
 
@@ -60,7 +64,7 @@ class MacroPage(QWidget):
         lay.addLayout(kpi_row)
 
         tabs = QTabWidget()
-        self.tbl_matrix = make_table(["经济体", "增长", "通胀", "就业", "利率/货币", "信用/流动性", "市场/估值", "覆盖率"])
+        self.tbl_matrix = make_table(["经济体", "维度覆盖"])
         self.tbl_indicators = make_table(["经济体", "指标 ID", "名称", "最新值", "单位", "日期", "状态"])
         tabs.addTab(self.tbl_matrix, "经济体×维度覆盖矩阵")
 
@@ -71,9 +75,12 @@ class MacroPage(QWidget):
         self.ed_ind_filter = QLineEdit()
         self.ed_ind_filter.setPlaceholderText("🔍 按经济体 / 指标 ID / 名称 / 状态实时过滤...")
         self.ed_ind_filter.textChanged.connect(self._filter_indicators_table)
+        self.chk_ind_cb_only = QCheckBox("仅看五大央行实时指标")
+        self.chk_ind_cb_only.toggled.connect(self._filter_indicators_table)
         self.chk_ind_bad_only = QCheckBox("仅看异常 / 缺失项")
         self.chk_ind_bad_only.toggled.connect(self._filter_indicators_table)
         ind_filter_bar.addWidget(self.ed_ind_filter, 1)
+        ind_filter_bar.addWidget(self.chk_ind_cb_only)
         ind_filter_bar.addWidget(self.chk_ind_bad_only)
         ind_lay.addLayout(ind_filter_bar)
         ind_lay.addWidget(self.tbl_indicators, 1)
@@ -98,16 +105,56 @@ class MacroPage(QWidget):
 
         lay.addWidget(tabs, 1)
 
+    def _populate_real_coverage_matrix(self, raw_snap: dict[str, Any] | None, reg: dict[str, Any], workbench_data: Any) -> None:
+        if raw_snap and reg and workbench_data and hasattr(workbench_data, "economy_dimension_matrix"):
+            try:
+                mat = workbench_data.economy_dimension_matrix(raw_snap, reg)
+                acs = mat.get("asset_classes") or []
+                rows = mat.get("rows") or []
+                headers = ["经济体"] + [str(a) for a in acs] + ["综合覆盖率"]
+                self.tbl_matrix.setColumnCount(len(headers))
+                self.tbl_matrix.setHorizontalHeaderLabels(headers)
+                self.tbl_matrix.setRowCount(len(rows))
+                for r, row in enumerate(rows):
+                    present_sum, active_sum = 0, 0
+                    vals = [str(row.get("经济体", ""))]
+                    for ac in acs:
+                        cell_s = str(row.get(ac, "—"))
+                        vals.append(cell_s)
+                        if "/" in cell_s:
+                            p_s, a_s = cell_s.split("/", 1)
+                            try:
+                                present_sum += int(p_s)
+                                active_sum += int(a_s)
+                            except ValueError:
+                                pass
+                    pct_s = f"{present_sum}/{active_sum} ({present_sum * 100 // active_sum}%)" if active_sum else "—"
+                    vals.append(pct_s)
+                    for c, val in enumerate(vals):
+                        self.tbl_matrix.setItem(r, c, QTableWidgetItem(val))
+                return
+            except Exception:
+                pass
+        # Honest empty state when no snapshot exists yet (never fake 100% checkmarks!)
+        self.tbl_matrix.setColumnCount(2)
+        self.tbl_matrix.setHorizontalHeaderLabels(["状态", "说明"])
+        self.tbl_matrix.setRowCount(1)
+        self.tbl_matrix.setItem(0, 0, QTableWidgetItem("尚无研究快照"))
+        self.tbl_matrix.setItem(0, 1, QTableWidgetItem("点击右上角「🚀 运行 15 步采集管线」生成当日研究快照后，此处自动展示真实经济体×维度覆盖率。"))
+
     def load_data(self) -> None:
         workbench_data = get_workbench_data()
         data_sources = get_data_sources()
+        eng_root = engine_root_dir()
+        raw_snap = None
+        reg: dict[str, Any] = {"metrics": [], "by_id": {}}
         snap: dict[str, Any] = {}
         if workbench_data and hasattr(workbench_data, "latest_snapshot"):
             try:
-                raw_snap, _ = workbench_data.latest_snapshot(str(ROOT_DIR))
-                if not raw_snap and BASE_DIR != ROOT_DIR:
+                raw_snap, _ = workbench_data.latest_snapshot(str(eng_root))
+                if not raw_snap and BASE_DIR != eng_root:
                     raw_snap, _ = workbench_data.latest_snapshot(str(BASE_DIR))
-                reg = workbench_data.load_registry(str(ROOT_DIR)) if hasattr(workbench_data, "load_registry") else {"metrics": [], "by_id": {}}
+                reg = workbench_data.load_registry(str(eng_root)) if hasattr(workbench_data, "load_registry") else reg
                 if raw_snap:
                     facts_by_id = {f.get("metric_id"): f for f in (raw_snap.get("facts") or []) if isinstance(f, dict)}
                     ind_list = []
@@ -138,12 +185,12 @@ class MacroPage(QWidget):
                             })
                     mw_rows = []
                     if hasattr(workbench_data, "market_window_rows"):
-                        for r in workbench_data.market_window_rows(raw_snap, reg, root=str(ROOT_DIR))[:40]:
+                        for r in workbench_data.market_window_rows(raw_snap, reg, root=str(eng_root))[:40]:
                             mid = r.get("ID", "")
                             series_vals, series_dates = [], []
                             if mid and hasattr(workbench_data, "metric_series"):
                                 try:
-                                    s_info = workbench_data.metric_series(mid, snapshot=raw_snap, root=str(ROOT_DIR)) or {}
+                                    s_info = workbench_data.metric_series(mid, snapshot=raw_snap, root=str(eng_root)) or {}
                                     pts = s_info.get("series") or []
                                     series_dates = [str(p[0]) for p in pts[-60:]]
                                     series_vals = [float(p[1]) for p in pts[-60:]]
@@ -156,7 +203,7 @@ class MacroPage(QWidget):
                                 "3m": r.get("3m变化", "—"),
                                 "1y": r.get("1y变化", "—"),
                                 "5y": r.get("5y变化", "—"),
-                                "series": series_vals or [1.0, 1.0],
+                                "series": series_vals,
                                 "dates": series_dates,
                                 "unit": "",
                             })
@@ -205,6 +252,7 @@ class MacroPage(QWidget):
                         "unit": cm.get("unit", ""),
                         "date": cm.get("date", ""),
                         "status": cm.get("status", "PASS"),
+                        "is_cb": True,
                     })
             snap["indicators"] = cur_inds
             snap["total_indicators"] = len(cur_inds)
@@ -233,37 +281,20 @@ class MacroPage(QWidget):
 
         self.ctx.set_status(f"● 快照已刷新 ({datetime.now().strftime('%H:%M:%S')})", "#10B981")
 
-        self.kpi_date.setText(str(snap.get("snapshot_date") or snap.get("date") or datetime.now().strftime("%Y-%m-%d")))
-        gate = snap.get("gate_a_status") or snap.get("gate_a") or "PASS"
+        self.kpi_date.setText(str(snap.get("snapshot_date") or snap.get("date") or "未生成快照"))
+        gate = snap.get("gate_a_status") or snap.get("gate_a") or ("仅央行缓存" if cb_metrics else "待采集")
         self.kpi_gate.setText(str(gate))
-        self.kpi_gate.setStyleSheet(
-            f"color: {'#10B981' if 'PASS' in str(gate).upper() else '#F43F5E'}; font-size: 20px; font-weight: bold; background: transparent;"
-        )
+        gate_color = "#10B981" if "PASS" in str(gate).upper() else ("#F59E0B" if "DEGRADED" in str(gate).upper() or "缓存" in str(gate) else "#F43F5E")
+        self.kpi_gate.setStyleSheet(f"color: {gate_color}; font-size: 20px; font-weight: bold; background: transparent;")
 
         indicators = snap.get("indicators") or []
         if isinstance(indicators, dict):
             indicators = [{"id": k, **v} if isinstance(v, dict) else {"id": k, "value": v} for k, v in indicators.items()]
         missing_cnt = sum(1 for x in indicators if x.get("status") in ("missing", "degraded", "error") or x.get("value") is None)
-        self.kpi_total.setText(str(snap.get("total_indicators") or len(indicators) or 110))
+        self.kpi_total.setText(f"{len(indicators)} 项")
         self.kpi_missing.setText(f"{missing_cnt} 项")
 
-        matrix_rows = snap.get("coverage_matrix") or [
-            ["美国 (US)", "✔", "✔", "✔", "✔", "✔", "✔", "100%"],
-            ["中国 (CN)", "✔", "✔", "✔", "✔", "✔", "✔", "100%"],
-            ["欧元区 (EU)", "✔", "✔", "✔", "✔", "✔", "✔", "95%"],
-            ["日本 (JP)", "✔", "✔", "✔", "✔", "✔", "✔", "95%"],
-            ["全球 (GLB)", "✔", "✔", "-", "✔", "✔", "✔", "90%"],
-            ["香港 (HK)", "✔", "✔", "✔", "✔", "✔", "✔", "95%"],
-        ]
-        self.tbl_matrix.setRowCount(len(matrix_rows))
-        for r, row in enumerate(matrix_rows):
-            vals = (
-                row
-                if isinstance(row, list)
-                else [row.get("region", ""), row.get("growth", ""), row.get("inflation", ""), row.get("labor", ""), row.get("rates", ""), row.get("credit", ""), row.get("market", ""), row.get("coverage", "")]
-            )
-            for c, val in enumerate(vals[:8]):
-                self.tbl_matrix.setItem(r, c, QTableWidgetItem(str(val)))
+        self._populate_real_coverage_matrix(raw_snap, reg, workbench_data)
 
         self.tbl_indicators.setUpdatesEnabled(False)
         self.tbl_indicators.setRowCount(len(indicators))
@@ -280,11 +311,7 @@ class MacroPage(QWidget):
         self.tbl_indicators.setUpdatesEnabled(True)
         self._filter_indicators_table()
 
-        mkt_rows = snap.get("market_windows") or [
-            {"name": "S&P 500", "latest": "5950.2", "1m": "+1.8%", "3m": "+4.2%", "1y": "+21.5%", "5y": "+88.0%", "series": [5400, 5520, 5610, 5780, 5840, 5950.2]},
-            {"name": "US 10Y Yield", "latest": "4.28%", "1m": "+8bp", "3m": "+15bp", "1y": "-12bp", "5y": "+250bp", "series": [4.10, 4.18, 4.05, 4.22, 4.30, 4.28]},
-            {"name": "CSI 300", "latest": "3980.5", "1m": "+2.4%", "3m": "+7.1%", "1y": "+11.3%", "5y": "-12.4%", "series": [3650, 3720, 3810, 3900, 3940, 3980.5]},
-        ]
+        mkt_rows = snap.get("market_windows") or []
         self._mkt_cache = mkt_rows
         self.tbl_market.setRowCount(len(mkt_rows))
         for r, row in enumerate(mkt_rows):
@@ -293,6 +320,8 @@ class MacroPage(QWidget):
                 self.tbl_market.setItem(r, c, QTableWidgetItem(str(v)))
         if mkt_rows:
             self._on_market_row_clicked(0, 0)
+        else:
+            self.trend_chart.set_data("暂无市场走势数据（请先运行采集管线）", [], [])
         self.sec_combo.blockSignals(True)
         self.sec_combo.clear()
         self.sec_combo.addItem("无 (仅主轴)", "")
@@ -303,7 +332,7 @@ class MacroPage(QWidget):
     def _on_market_row_clicked(self, row: int, _col: int) -> None:
         if 0 <= row < len(self._mkt_cache):
             item = self._mkt_cache[row]
-            series = item.get("series") or [1.0, 1.02, 1.01, 1.05]
+            series = item.get("series") or []
             labels = item.get("dates") or [f"T-{len(series) - 1 - i}" for i in range(len(series))]
             self.trend_chart.set_data(f"{item.get('name', '资产')} 走势", labels, series)
 
@@ -313,21 +342,26 @@ class MacroPage(QWidget):
             self.trend_chart.set_secondary_series([], [], "", "")
             return
         item = self._mkt_cache[int(idx)]
-        series = item.get("series") or [1.0, 1.01, 0.99, 1.03]
+        series = item.get("series") or []
         labels = item.get("dates") or [f"T-{len(series) - 1 - i}" for i in range(len(series))]
         self.trend_chart.set_secondary_series(labels, series, str(item.get("name", "")), str(item.get("unit", "")))
 
     def _filter_indicators_table(self) -> None:
         kw = self.ed_ind_filter.text().strip().lower()
         bad_only = self.chk_ind_bad_only.isChecked()
+        cb_only = self.chk_ind_cb_only.isChecked()
+        cb_prefixes = ("hkma_", "boj_", "fed_", "ecb_", "eurostat_", "bis_", "imf_")
         for r in range(self.tbl_indicators.rowCount()):
             row_texts = [
                 (self.tbl_indicators.item(r, c).text().lower() if self.tbl_indicators.item(r, c) else "")
                 for c in range(self.tbl_indicators.columnCount())
             ]
+            mid_txt = row_texts[1] if len(row_texts) > 1 else ""
             status_txt = row_texts[6] if len(row_texts) > 6 else ""
             val_txt = row_texts[3] if len(row_texts) > 3 else ""
             is_bad = status_txt in ("missing", "degraded", "error") or val_txt in ("missing", "none", "")
+            is_cb = mid_txt.startswith(cb_prefixes)
             match_kw = not kw or any(kw in t for t in row_texts)
             match_bad = not bad_only or is_bad
-            self.tbl_indicators.setRowHidden(r, not (match_kw and match_bad))
+            match_cb = not cb_only or is_cb
+            self.tbl_indicators.setRowHidden(r, not (match_kw and match_bad and match_cb))

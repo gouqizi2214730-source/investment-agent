@@ -91,14 +91,6 @@ PROVIDER_PRESETS: dict[str, ProviderPreset] = {
         env_key="DASHSCOPE_API_KEY",
         env_base_url="DASHSCOPE_BASE_URL",
     ),
-    "zhipu": ProviderPreset(
-        key="zhipu",
-        name="Zhipu GLM",
-        base_url=_u("https", "open.bigmodel.cn/api/paas/v4"),
-        default_model="glm-4-flash",
-        env_key="ZHIPU_API_KEY",
-        env_base_url="ZHIPU_BASE_URL",
-    ),
     "siliconflow": ProviderPreset(
         key="siliconflow",
         name="SiliconFlow",
@@ -164,8 +156,6 @@ PROVIDER_ALIASES: dict[str, str] = {
     "google gemini": "gemini",
     "qwen / 通义千问": "dashscope",
     "tongyi qianwen (dashscope)": "dashscope",
-    "zhipu glm": "zhipu",
-    "智谱 glm": "zhipu",
     "moonshot kimi": "moonshot",
     "siliconflow": "siliconflow",
     "硅基流动": "siliconflow",
@@ -222,6 +212,12 @@ def save_llm_config(config: dict[str, Any]) -> Path:
         "api_style": str(config.get("api_style") or "").strip() or PROVIDER_PRESETS.get(prov, PROVIDER_PRESETS["custom"]).api_style,
     }
     atomic_write_json(path, payload)
+    try:
+        from ia_desktop.core.config import sync_llm_env_vars
+
+        sync_llm_env_vars(payload)
+    except Exception:
+        pass
     return path
 
 

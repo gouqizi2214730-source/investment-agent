@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from datetime import datetime
 
 from PySide6.QtWidgets import (
@@ -20,7 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ia_desktop.ui.bridge import get_data_sources, py_cmd, run_subprocess
+from ia_desktop.ui.bridge import format_cli_output, get_data_sources, py_cmd, run_subprocess
 from ia_desktop.ui.pages.base import AppContext
 from ia_desktop.ui.widgets import make_table
 
@@ -52,6 +53,7 @@ class SourcesPage(QWidget):
         super().__init__(parent)
         self.ctx = ctx
         self.src_inputs: dict[str, QLineEdit] = {}
+        self._inc_cancel: threading.Event | None = None
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -65,21 +67,18 @@ class SourcesPage(QWidget):
         btn_save = QPushButton("保存接口配置")
         btn_save.setObjectName("PrimaryBtn")
         btn_save.clicked.connect(self.save_config)
+        btn_diag = QPushButton("🔍 网络线路诊断")
+        btn_diag.clicked.connect(lambda: self._test_single_source("network", "网络线路诊断"))
         btn_test = QPushButton("一键测试全部数据源")
         btn_test.clicked.connect(self.test_all_sources)
-        btn_upd = QPushButton("一键 update 更新数据")
-        btn_upd.setObjectName("SuccessBtn")
-        btn_upd.clicked.connect(
-            lambda: self._run_source_cmd(
-                "update",
-                py_cmd("ia_cli.py", "update", "--yes", "--allow-revision", "--revision-reason", "desktop_ui_update"),
-            )
-        )
+        btn_pipe = QPushButton("🚀 运行 15 步全量管线")
+        btn_pipe.setObjectName("SuccessBtn")
+        btn_pipe.clicked.connect(self._launch_full_pipeline)
         btn_doc = QPushButton("一键 doctor 诊断")
         btn_doc.clicked.connect(lambda: self._run_source_cmd("doctor", py_cmd("ia_cli.py", "doctor")))
         hdr.addWidget(title)
         hdr.addStretch()
-        for b in (btn_save, btn_test, btn_upd, btn_doc):
+        for b in (btn_save, btn_diag, btn_test, btn_pipe, btn_doc):
             hdr.addWidget(b)
         lay.addLayout(hdr)
 
@@ -91,13 +90,17 @@ class SourcesPage(QWidget):
         for k, v in items:
             lbl = (v.get("label") or v.get("name") or k) if isinstance(v, dict) else k
             self.cmb_src_group.addItem(f"{lbl} ({k})", k)
-        btn_inc = QPushButton("⚡ 增量更新 (带进度)")
-        btn_inc.setObjectName("PrimaryBtn")
-        btn_inc.clicked.connect(self.run_macro_update_with_progress)
+        self.btn_inc = QPushButton("⚡ 增量更新 (带进度)")
+        self.btn_inc.setObjectName("PrimaryBtn")
+        self.btn_inc.clicked.connect(self.run_macro_update_with_progress)
+        self.btn_inc_stop = QPushButton("⏹ 停止")
+        self.btn_inc_stop.setObjectName("DangerBtn")
+        self.btn_inc_stop.setEnabled(False)
+        self.btn_inc_stop.clicked.connect(self._stop_incremental_update)
         self.src_progress = QProgressBar()
         self.src_progress.setRange(0, 100)
         self.lbl_src_prog = QLabel("就绪")
-        for widget in (QLabel("采集分组:"), self.cmb_src_group, btn_inc, self.src_progress, self.lbl_src_prog):
+        for widget in (QLabel("采集分组:"), self.cmb_src_group, self.btn_inc, self.btn_inc_stop, self.src_progress, self.lbl_src_prog):
             prog_row.addWidget(widget)
         prog_row.setStretchFactor(self.src_progress, 1)
         lay.addLayout(prog_row)
@@ -130,7 +133,7 @@ class SourcesPage(QWidget):
 
         self.sources_log = QPlainTextEdit()
         self.sources_log.setReadOnly(True)
-        self.src_tabs.addTab(self.sources_log, "连通性测试 / update / doctor 输出")
+        self.src_tabs.addTab(self.sources_log, "连通性测试 / 增量更新 / doctor 输出")
         lay.addWidget(self.src_tabs, 1)
 
     def load_data(self) -> None:
@@ -181,6 +184,10 @@ class SourcesPage(QWidget):
             f"[{datetime.now().strftime('%H:%M:%S')}] 数据源接口配置已持久化保存至 .env 与 data_sources_config.json。"
         )
 
+    def _launch_full_pipeline(self) -> None:
+        self.save_config()
+        self.ctx.start_weekly_pipeline(mode="parallel")
+
     def _test_single_source(self, source_id: str, label: str) -> None:
         self.save_config()
         self.src_tabs.setCurrentIndex(2)
@@ -218,7 +225,8 @@ class SourcesPage(QWidget):
                     icon = "✅" if item.get("ok") else "⚠️"
                     lines.append(f"{icon} [{item.get('id')}] {item.get('message')}")
                 return "\n".join(lines)
-            return run_subprocess(py_cmd("ia_cli.py", "doctor"), timeout=120).stdout
+            res = run_subprocess(py_cmd("ia_cli.py", "doctor"), timeout=120.0)
+            return format_cli_output(res.output)
 
         self.ctx.run_bg(
             "测试全部数据源",
@@ -227,19 +235,41 @@ class SourcesPage(QWidget):
         )
 
     def _run_source_cmd(self, name: str, cmd: list[str]) -> None:
-        self.sources_log.setPlainText(f"正在静默运行 {name} ...")
+        self.src_tabs.setCurrentIndex(2)
+        self.sources_log.setPlainText(f"正在后台运行 {name} ...")
+        cancel_ev = self.ctx.new_cancel_event()
+
+        def _job() -> str:
+            res = run_subprocess(cmd, timeout=180.0, cancel_event=cancel_ev)
+            formatted = format_cli_output(res.output)
+            return f"[Exit Code: {res.returncode} | 耗时 {res.elapsed_sec:.1f}s]\n{formatted}".strip()
+
         self.ctx.run_bg(
             name,
-            lambda: run_subprocess(cmd, timeout=240).stdout,
+            _job,
             lambda out, err: self.sources_log.setPlainText(err if err else (out or "执行完成")),
+            cancel_event=cancel_ev,
         )
 
+    def _stop_incremental_update(self) -> None:
+        if self._inc_cancel is not None:
+            self._inc_cancel.set()
+            self.lbl_src_prog.setText("正在停止增量更新...")
+            self.sources_log.appendPlainText("⏹️ 收到停止指令，正在终止采集子进程...")
+
     def run_macro_update_with_progress(self) -> None:
+        if self._inc_cancel is not None:
+            return
         group_key = self.cmb_src_group.currentData() or "all"
+        self.src_tabs.setCurrentIndex(2)
         self.src_progress.setValue(0)
         self.lbl_src_prog.setText("正在准备增量更新...")
-        self.sources_log.appendPlainText(f">>> 开始增量更新 (分组: {group_key})...")
+        self.sources_log.appendPlainText(f"\n>>> 开始增量更新 (分组: {group_key})...")
         data_sources = get_data_sources()
+        cancel_ev = self.ctx.new_cancel_event()
+        self._inc_cancel = cancel_ev
+        self.btn_inc.setEnabled(False)
+        self.btn_inc_stop.setEnabled(True)
 
         def _job() -> str:
             if data_sources and hasattr(data_sources, "run_macro_update_with_progress"):
@@ -252,16 +282,30 @@ class SourcesPage(QWidget):
                         pct, msg = 50, " ".join(str(a) for a in args)
                     self.ctx.signals.progress_signal.emit(max(0, min(100, pct)), msg)
 
-                res = data_sources.run_macro_update_with_progress(group=group_key, progress_cb=_cb)
-                self.ctx.signals.progress_signal.emit(100, "增量更新完成")
+                res = data_sources.run_macro_update_with_progress(
+                    group=group_key,
+                    progress_cb=_cb,
+                    on_line=lambda ln: self.ctx.signals.source_log_signal.emit(ln),
+                    cancel_event=cancel_ev,
+                )
                 return str(res)
             return "data_sources.run_macro_update_with_progress 不可用"
 
         def _done(out: str, err: str | None) -> None:
-            self.sources_log.appendPlainText(out or err or "完成")
+            self._inc_cancel = None
+            self.btn_inc.setEnabled(True)
+            self.btn_inc_stop.setEnabled(False)
+            if err:
+                self.sources_log.appendPlainText(f"❌ 增量更新异常: {err}")
+            elif out:
+                self.sources_log.appendPlainText(out)
             self.ctx.refresh_macro()
 
-        self.ctx.run_bg("增量更新数据源", _job, _done)
+        self.ctx.run_bg("增量更新数据源", _job, _done, cancel_event=cancel_ev)
+
+    def append_log(self, line: str) -> None:
+        if line is not None:
+            self.sources_log.appendPlainText(line)
 
     def on_progress(self, pct: int, msg: str) -> None:
         self.src_progress.setValue(max(0, min(100, int(pct))))

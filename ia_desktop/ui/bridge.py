@@ -1,18 +1,21 @@
-"""Typed lazy service bridge and subprocess/data helpers for desktop UI (replaces dynamic globals() hacks)."""
+"""Typed lazy service bridge, proxy-aware subprocess helpers, and CLI envelope formatter for desktop UI."""
 from __future__ import annotations
 
 import importlib
-import os
-import subprocess
-import sys
+import json
+import threading
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, Callable
 
-from ia_desktop.core.paths import BASE_DIR, ROOT_DIR
+from ia_desktop.core.paths import BASE_DIR, ROOT_DIR, engine_root_dir
+from ia_desktop.core.process import (
+    ProcessResult,
+    build_script_command,
+    run_streaming_process,
+)
 from ia_desktop.core.storage import read_json_from_roots, read_jsonl_from_roots
 
-NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _MODULE_CACHE: dict[str, ModuleType | None] = {}
 
 
@@ -52,44 +55,80 @@ def get_app_version() -> str:
 
 def py_cmd(script_rel: str, *args: str) -> list[str]:
     """Build a subprocess command invoking an upstream script in source or frozen EXE mode."""
-    if getattr(sys, "frozen", False):
-        if Path(script_rel).name == "ia_cli.py":
-            return [sys.executable, "--mode", "cli", *args]
-        return [sys.executable, "--mode", "script", script_rel, *args]
-    cand = ROOT_DIR / script_rel
-    if not cand.exists():
-        cand = BASE_DIR / script_rel
-    return [sys.executable, str(cand), *args]
+    return build_script_command(script_rel, *args, root=engine_root_dir())
 
 
 def run_subprocess(
     cmd: list[str],
     cwd: Path | str | None = None,
-    timeout: int = 180,
-) -> subprocess.CompletedProcess[str]:
-    """Run a child script silently (``CREATE_NO_WINDOW`` on Windows) with UTF-8 output decoding."""
-    env = dict(os.environ)
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
-    return subprocess.run(
+    timeout: float = 300.0,
+    *,
+    domestic_only: bool = False,
+    on_line: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> ProcessResult:
+    """Run a child script silently with proxy env injection, live streaming, and process-tree cleanup."""
+    return run_streaming_process(
         cmd,
-        cwd=str(cwd or ROOT_DIR),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+        cwd=cwd or engine_root_dir(),
         timeout=timeout,
-        check=False,
-        creationflags=NO_WINDOW,
-        env=env,
+        domestic_only=domestic_only,
+        on_line=on_line,
+        cancel_event=cancel_event,
     )
 
 
+def format_cli_output(raw_text: str) -> str:
+    """Pretty-format ``ia_cli.py`` JSON envelope output into readable text while keeping all details."""
+    text = (raw_text or "").strip()
+    if not text:
+        return ""
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end <= start:
+        return text
+    try:
+        obj = json.loads(text[start : end + 1])
+    except Exception:
+        return text
+    if not isinstance(obj, dict) or "capability" not in obj:
+        return text
+
+    prefix = text[:start].strip()
+    lines: list[str] = []
+    if prefix:
+        lines.append(prefix)
+    cap = obj.get("capability", "")
+    ok = obj.get("ok", False)
+    lines.append(f"{'✅' if ok else '⚠️'} [{cap}] 执行状态: {'成功' if ok else '未就绪/失败'}")
+    if obj.get("error"):
+        err = obj["error"]
+        if isinstance(err, dict):
+            lines.append(f"❌ 错误: {err.get('message') or err.get('code') or err}")
+            if err.get("hint"):
+                lines.append(f"💡 建议: {err['hint']}")
+        else:
+            lines.append(f"❌ 错误: {err}")
+    warnings = obj.get("warnings") or []
+    if warnings:
+        lines.append("⚠️ 提示/降级:")
+        for w in warnings[:10]:
+            lines.append(f"  - {w}")
+    snap = obj.get("snapshot")
+    if isinstance(snap, dict) and snap:
+        lines.append(
+            f"📅 快照: {snap.get('target_date') or snap.get('snapshot_id', '—')} | Gate A: {snap.get('gate_a', '—')}"
+        )
+    lines.append("")
+    lines.append(json.dumps(obj.get("data", obj), ensure_ascii=False, indent=2))
+    return "\n".join(lines)
+
+
 def read_json(rel_path: str, default: Any = None) -> Any:
-    """Read a JSON artifact searching ``BASE_DIR`` then ``ROOT_DIR``."""
-    return read_json_from_roots(rel_path, (BASE_DIR, ROOT_DIR), default=default)
+    """Read a JSON artifact searching ``engine_root_dir()``, ``BASE_DIR``, and ``ROOT_DIR``."""
+    return read_json_from_roots(rel_path, (engine_root_dir(), BASE_DIR, ROOT_DIR), default=default)
 
 
 def read_jsonl(rel_path: str) -> list[dict[str, Any]]:
-    """Read a JSONL artifact searching ``BASE_DIR`` then ``ROOT_DIR``."""
-    return read_jsonl_from_roots(rel_path, (BASE_DIR, ROOT_DIR))
+    """Read a JSONL artifact searching ``engine_root_dir()``, ``BASE_DIR``, and ``ROOT_DIR``."""
+    return read_jsonl_from_roots(rel_path, (engine_root_dir(), BASE_DIR, ROOT_DIR))

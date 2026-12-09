@@ -1,8 +1,9 @@
-"""Runtime compatibility patches for frozen Windows builds (pyarrow, SSL, FRED zero-key, HiDPI, stdio, subprocess)."""
+"""Runtime compatibility patches for frozen Windows builds (pyarrow, SSL/timeouts, proxy bypass, FRED zero-key, HiDPI, stdio, subprocess)."""
 from __future__ import annotations
 
 import ctypes
 import os
+import socket
 import ssl
 import subprocess
 import sys
@@ -11,6 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from ia_desktop.core.paths import project_root_dir, user_data_dir
+
+DEFAULT_NETWORK_TIMEOUT: float = 25.0
 
 
 def patch_pyarrow_compat() -> None:
@@ -41,8 +44,31 @@ def create_ssl_contexts() -> tuple[ssl.SSLContext, ssl.SSLContext]:
     return verified, unverified
 
 
+def patch_proxy_bypass_compat() -> None:
+    """Honor ``IA_BYPASS_SYSTEM_PROXY=1`` in child processes so Windows Registry dead proxies never hang urllib/feedparser/requests."""
+    orig_getproxies = urllib.request.getproxies
+    if getattr(orig_getproxies, "_ia_proxy_patched", False):
+        return
+
+    def _safe_getproxies() -> dict[str, str]:
+        if os.environ.get("IA_BYPASS_SYSTEM_PROXY") == "1":
+            return {}
+        return orig_getproxies()
+
+    setattr(_safe_getproxies, "_ia_proxy_patched", True)
+    urllib.request.getproxies = _safe_getproxies  # type: ignore[assignment]
+    try:
+        import requests.utils as _req_utils
+
+        _req_utils.getproxies = _safe_getproxies  # type: ignore[assignment]
+    except Exception:
+        pass
+
+
 def patch_ssl_compat() -> None:
-    """Ensure ``urllib.request.urlopen`` falls back cleanly on missing intermediate CA certs."""
+    """Ensure ``urllib.request.urlopen`` never hangs infinitely (e.g. ``feedparser.parse``) and falls back cleanly on missing CA certs."""
+    if socket.getdefaulttimeout() is None:
+        socket.setdefaulttimeout(DEFAULT_NETWORK_TIMEOUT)
     orig_urlopen = urllib.request.urlopen
     if getattr(orig_urlopen, "_ia_ssl_patched", False):
         return
@@ -59,7 +85,10 @@ def patch_ssl_compat() -> None:
         context: Any = None,
     ) -> Any:
         kwargs: dict[str, Any] = {}
-        if timeout is not ...:
+        # Prevent infinite hangs when callers like feedparser.parse(url) omit timeout
+        if timeout is ... or timeout is None:
+            kwargs["timeout"] = DEFAULT_NETWORK_TIMEOUT
+        else:
             kwargs["timeout"] = timeout
         if context is not None:
             kwargs["context"] = context
@@ -315,13 +344,45 @@ def patch_frozen_subprocess() -> None:
     subprocess.Popen.__init__ = _patched_popen_init  # type: ignore[method-assign]
 
 
+def hydrate_saved_env_defaults() -> None:
+    """Populate saved desktop data-source & LLM env vars into ``os.environ`` without overwriting caller env."""
+    bypass = os.environ.get("IA_BYPASS_SYSTEM_PROXY") == "1"
+    try:
+        from ia_desktop.core.config import load_data_source_config
+
+        load_data_source_config()
+    except Exception:
+        pass
+    if bypass:
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy", "YF_PROXY"):
+            os.environ.pop(k, None)
+    try:
+        from ia_desktop.llm.presets import load_llm_config
+
+        saved_llm = load_llm_config()
+        if saved_llm:
+            for env_k, cfg_k in (
+                ("MODEL_PROVIDER", "provider"),
+                ("MODEL_BASE_URL", "base_url"),
+                ("MODEL_NAME", "model"),
+                ("MODEL_API_KEY", "api_key"),
+            ):
+                val = str(saved_llm.get(cfg_k) or "").strip()
+                if val and not os.environ.get(env_k):
+                    os.environ[env_k] = val
+    except Exception:
+        pass
+
+
 def install_runtime_patches() -> Path:
     """Install all desktop runtime compatibility guards and return the resolved base directory."""
     patch_pyarrow_compat()
+    patch_proxy_bypass_compat()
     patch_ssl_compat()
     patch_fred_zero_key_fallback()
     redirect_stdio()
     enable_windows_hidpi()
     base = setup_import_paths()
     patch_frozen_subprocess()
+    hydrate_saved_env_defaults()
     return base

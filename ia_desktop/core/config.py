@@ -1,4 +1,4 @@
-"""Unified data-source configuration store with explicit-clear semantics and endpoint resolution."""
+"""Unified data-source & runtime env configuration store with explicit-clear semantics and endpoint resolution."""
 from __future__ import annotations
 
 import os
@@ -10,6 +10,7 @@ from ia_desktop.core import paths
 from ia_desktop.core.storage import atomic_write_json, parse_env_file, read_json_file, write_env_file
 
 BASE_DIR: Path = paths.BASE_DIR
+ROOT_DIR: Path = paths.ROOT_DIR
 USER_DATA_DIR: Path = paths.USER_DATA_DIR
 CONFIG_FILE: Path = paths.DATA_SOURCES_CONFIG_FILE
 
@@ -42,6 +43,7 @@ DEFAULT_SOURCE_CONFIG: dict[str, Any] = {
 # 允许用户显式清空的配置项 (默认值为空串的代理 / 密钥 / 自定义端点)
 _CLEARABLE_KEYS: frozenset[str] = frozenset(k for k, v in DEFAULT_SOURCE_CONFIG.items() if v == "")
 _PROXY_KEYS: tuple[str, ...] = ("GLOBAL_PROXY", "YF_PROXY", "YAHOO_PROXY")
+_LLM_ENV_KEYS: tuple[str, ...] = ("MODEL_PROVIDER", "MODEL_BASE_URL", "MODEL_NAME", "MODEL_API_KEY")
 
 _ON_CONFIG_SAVED_HOOKS: list[Callable[[], None]] = []
 
@@ -62,10 +64,26 @@ def _derive_yf_proxy(cfg: dict[str, Any]) -> str:
     return str(cfg.get("YF_PROXY") or "").strip()
 
 
+def _env_read_paths() -> list[Path]:
+    # In PyInstaller 6 (--onedir), ROOT_DIR (_internal) may differ from BASE_DIR (exe dir).
+    # Only include ROOT_DIR/.env when BASE_DIR hasn't been monkeypatched by unit tests.
+    candidates = [BASE_DIR / ".env", USER_DATA_DIR / ".env"]
+    if BASE_DIR == paths.BASE_DIR and ROOT_DIR != BASE_DIR:
+        candidates.insert(0, ROOT_DIR / ".env")
+    return paths.unique_paths(*candidates)
+
+
+def _env_write_paths() -> list[Path]:
+    candidates = [USER_DATA_DIR / ".env", BASE_DIR / ".env"]
+    if BASE_DIR == paths.BASE_DIR and ROOT_DIR != BASE_DIR:
+        candidates.append(ROOT_DIR / ".env")
+    return paths.unique_paths(*candidates)
+
+
 def load_data_source_config() -> dict[str, Any]:
     """Load merged data-source configuration from ``.env`` and ``data_sources_config.json``."""
     cfg = dict(DEFAULT_SOURCE_CONFIG)
-    for env_path in (BASE_DIR / ".env", USER_DATA_DIR / ".env"):
+    for env_path in _env_read_paths():
         for k, v in parse_env_file(env_path).items():
             if k in cfg and v:
                 cfg[k] = v
@@ -77,8 +95,6 @@ def load_data_source_config() -> dict[str, Any]:
             if v not in (None, ""):
                 cfg[k] = v
             elif k in _CLEARABLE_KEYS:
-                # 用户在界面中显式清空的代理/密钥: 以 data_sources_config.json 为准,
-                # 避免安装目录 .env (可能只读或残留旧值) 让已清空的失效代理"复活"
                 cfg[k] = ""
                 explicitly_cleared.add(k)
 
@@ -95,9 +111,17 @@ def load_data_source_config() -> dict[str, Any]:
         if isinstance(v, str) and v:
             os.environ[k] = v
         elif k in explicitly_cleared:
-            # 已显式清空的代理/密钥同步从进程环境移除, 防止网络层继续使用失效配置
             os.environ.pop(k, None)
     return cfg
+
+
+def _merge_llm_env_for_dotenv(cfg: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(cfg)
+    for k in _LLM_ENV_KEYS:
+        val = os.environ.get(k, "").strip()
+        if val:
+            merged[k] = val
+    return merged
 
 
 def save_data_source_config(new_cfg: dict[str, Any]) -> dict[str, Any]:
@@ -119,9 +143,10 @@ def save_data_source_config(new_cfg: dict[str, Any]) -> dict[str, Any]:
             pass
 
     atomic_write_json(CONFIG_FILE, cfg)
-    for target in (USER_DATA_DIR / ".env", BASE_DIR / ".env"):
+    dotenv_payload = _merge_llm_env_for_dotenv(cfg)
+    for target in _env_write_paths():
         try:
-            write_env_file(target, cfg)
+            write_env_file(target, dotenv_payload)
         except Exception:
             pass
 
@@ -132,6 +157,31 @@ def save_data_source_config(new_cfg: dict[str, Any]) -> dict[str, Any]:
             else:
                 os.environ.pop(k, None)
     return cfg
+
+
+def sync_llm_env_vars(cfg: dict[str, Any]) -> None:
+    """Export GUI-configured LLM credentials into ``os.environ`` & ``.env`` for upstream scripts (``report_generator.py``)."""
+    mapping = {
+        "MODEL_PROVIDER": str(cfg.get("provider") or "").strip(),
+        "MODEL_BASE_URL": str(cfg.get("base_url") or "").strip(),
+        "MODEL_NAME": str(cfg.get("model") or "").strip(),
+        "MODEL_API_KEY": str(cfg.get("api_key") or "").strip(),
+    }
+    for k, v in mapping.items():
+        if v:
+            os.environ[k] = v
+        else:
+            os.environ.pop(k, None)
+    try:
+        ds_cfg = load_data_source_config()
+        dotenv_payload = _merge_llm_env_for_dotenv(ds_cfg)
+        for target in _env_write_paths():
+            try:
+                write_env_file(target, dotenv_payload)
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 
 def get_endpoint(key: str) -> str:
