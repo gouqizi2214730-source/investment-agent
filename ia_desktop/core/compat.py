@@ -475,20 +475,28 @@ def patch_tushare_no_token_sleep_bypass() -> None:
     def _smart_sleep(secs: float) -> None:
         nonlocal announced
         if secs >= 10.0 and not _has_tushare_credentials():
+            should_skip = False
             try:
                 caller = sys._getframe(1)
                 fn = caller.f_code.co_name
                 fname = caller.f_code.co_filename or ""
-                if fn == "_index_daily" and "china_market_collector" in fname:
-                    if not announced:
-                        announced = True
+                should_skip = fn == "_index_daily" and "china_market_collector" in fname
+            except Exception:
+                should_skip = False
+            if should_skip:
+                if not announced:
+                    announced = True
+                    try:
                         print(
-                            "  ℹ️ 未配置 TUSHARE_TOKEN，自动跳过 61s Tushare 限流空等，直转免费东财/腾讯备源",
+                            "  [fast-fallback] 未配置 TUSHARE_TOKEN，自动跳过 61s Tushare 限流空等，直转免费东财/腾讯备源",
                             flush=True,
                         )
-                    return
-            except Exception:
-                pass
+                    except Exception:
+                        try:
+                            print("  [fast-fallback] TUSHARE_TOKEN empty, skipping 61s Tushare sleep", flush=True)
+                        except Exception:
+                            pass
+                return
         orig_sleep(secs)
 
     setattr(_smart_sleep, "_ia_tushare_sleep_patched", True)
