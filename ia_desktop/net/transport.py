@@ -243,6 +243,12 @@ def http_get_text(
 ) -> tuple[bool, int, str, int]:
     """Fetch text over HTTP(S) with per-host route memory, semaphore limiting, and multi-route failover."""
     t0 = time.perf_counter()
+    try:
+        from ia_desktop.sources.endpoints import rewrite_endpoint_url
+
+        url = rewrite_endpoint_url(url)
+    except Exception:
+        pass
     req_headers = {
         "User-Agent": DEFAULT_UA,
         "Accept": "application/json, text/csv, text/plain, */*",

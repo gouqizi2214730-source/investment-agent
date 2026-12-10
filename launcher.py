@@ -108,10 +108,13 @@ def _run_self_test() -> int:
         app = PySide6.QtWidgets.QApplication.instance() or PySide6.QtWidgets.QApplication([])
         assert app is not None
         assert not PySide6.QtGui.QIcon(str(ico_path)).isNull(), f"QIcon is null for {ico_path}"
-        import fcntl, tempfile
+        import akshare as _ak, fcntl, tempfile
         import fact_engine, news_provenance, research_contract.scorecard_spec  # noqa: F401
+        from py_mini_racer import MiniRacer
         assert Path(fact_engine.REGISTRY_PATH).is_file(), f"Missing registry: {fact_engine.REGISTRY_PATH}"
         assert len(fact_engine.load_registry().get("by_id", {})) > 50, "metric_registry failed to load"
+        assert callable(getattr(_ak, "stock_zh_index_daily_em", None)) and callable(getattr(_ak, "macro_china_lpr", None)), "akshare compat missing"
+        assert MiniRacer().eval("1+1") == 2, "py_mini_racer mini_racer.dll failed"
         with tempfile.NamedTemporaryFile(mode="w+", delete=True) as tf:
             fcntl.flock(tf.fileno(), fcntl.LOCK_EX)
             fcntl.flock(tf.fileno(), fcntl.LOCK_UN)

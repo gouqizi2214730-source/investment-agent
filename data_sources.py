@@ -102,6 +102,12 @@ from ia_desktop.sources.runner import (
     run_macro_update,
     run_macro_update_with_progress,
 )
+from ia_desktop.sources.endpoints import (
+    ENDPOINT_CATALOG,
+    ENDPOINT_GROUPS,
+    list_all_endpoints,
+    test_single_endpoint,
+)
 from ia_desktop.sources.tester import (
     test_all_data_sources,
     test_data_source,
@@ -122,6 +128,8 @@ __all__ = [
     "CONFIG_FILE",
     "DEFAULT_SOURCE_CONFIG",
     "DEFAULT_UA",
+    "ENDPOINT_CATALOG",
+    "ENDPOINT_GROUPS",
     "FALLBACK_UAS",
     "USER_CB_CACHE_FILE",
     "USER_DATA_DIR",
@@ -136,6 +144,7 @@ __all__ = [
     "fetch_fed_all",
     "fetch_hkma_all",
     "get_registry_source_mapping",
+    "list_all_endpoints",
     "list_data_sources",
     "load_cached_central_banks",
     "load_data_source_config",
@@ -147,6 +156,7 @@ __all__ = [
     "sync_central_banks_to_daily_channels",
     "test_all_data_sources",
     "test_data_source",
+    "test_single_endpoint",
 ]
 
 install_facade(

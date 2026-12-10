@@ -1,20 +1,26 @@
-"""Page 5: Data Source Configuration Form, Registry Table, Single/Batch Tests & Incremental Update."""
+"""Page 5: Full Editable Data Endpoints Editor, Quick Config Form, Registry Table, Tests & Incremental Update."""
 from __future__ import annotations
 
 import os
 import threading
 from datetime import datetime
+from typing import Any
 
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QComboBox,
     QFormLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QTableWidget,
     QTableWidgetItem,
     QTabWidget,
     QVBoxLayout,
@@ -37,7 +43,7 @@ SOURCE_FORM_FIELDS: tuple[tuple[str, str, str], ...] = (
     ("IMF_BASE_URL", "🌐 IMF 国际货币基金组织 (WEO DataMapper 全球 GDP 增速预测)", "imf"),
     ("WORLDBANK_BASE_URL", "🌐 World Bank 世界银行 (全球主要经济体宏观增长数据库)", "worldbank"),
     ("FRED_API_KEY", "FRED API Key (可选，留空自动启用美联储免密钥公开通道)", "fred"),
-    ("TUSHARE_TOKEN", "Tushare Token (可选，留空自动由 AkShare 承接)", "tushare"),
+    ("TUSHARE_TOKEN", "Tushare Token (可选，留空或无效自动由 AkShare 承接)", "tushare"),
     ("AKSHARE_ENABLED", "AkShare 开关 (true/false，中国央行/A股/港股/社融)", "akshare"),
     ("YAHOO_PROXY", "Yahoo Finance 本地代理 (如 127.0.0.1:7890)", "yfinance"),
     ("FINNHUB_API_KEY", "Finnhub API Key (可选)", "finnhub"),
@@ -45,15 +51,30 @@ SOURCE_FORM_FIELDS: tuple[tuple[str, str, str], ...] = (
     ("CUSTOM_SOURCE_URL", "自定义数据源 URL (可选)", "custom"),
 )
 
+_KIND_BADGES: dict[str, str] = {
+    "url": "HTTP URL",
+    "akshare": "AkShare",
+    "secret": "密钥/Token",
+    "proxy": "网络代理",
+    "switch": "开关",
+}
+
 
 class SourcesPage(QWidget):
-    """数据来源接口中心页面"""
+    """数据来源接口中心页面（支持全量接口逐项查看、编辑、恢复默认与单测）"""
 
     def __init__(self, ctx: AppContext, parent: QWidget | None = None):
         super().__init__(parent)
         self.ctx = ctx
         self.src_inputs: dict[str, QLineEdit] = {}
         self._inc_cancel: threading.Event | None = None
+        self._endpoint_rows: list[dict[str, Any]] = []
+        self._endpoint_values: dict[str, str] = {}
+        self._endpoint_defaults: dict[str, str] = {}
+        self._endpoint_status_text: dict[str, tuple[str, str]] = {}
+        self._visible_endpoint_ids: list[str] = []
+        self._updating_ep_table: bool = False
+        self._loaded: bool = False
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -62,9 +83,9 @@ class SourcesPage(QWidget):
         lay.setSpacing(12)
 
         hdr = QHBoxLayout()
-        title = QLabel("🔌 数据来源接口中心 (110 项指标数据源)")
+        title = QLabel("🔌 数据来源接口中心 (全量数据接口可编辑 · 110 项指标映射)")
         title.setStyleSheet("font-size: 18px; font-weight: bold; color: #F8FAFC;")
-        btn_save = QPushButton("保存接口配置")
+        btn_save = QPushButton("💾 保存全部接口配置")
         btn_save.setObjectName("PrimaryBtn")
         btn_save.clicked.connect(self.save_config)
         btn_diag = QPushButton("🔍 网络线路诊断")
@@ -106,6 +127,84 @@ class SourcesPage(QWidget):
         lay.addLayout(prog_row)
 
         self.src_tabs = QTabWidget()
+
+        # ── Tab 1: 全量数据接口编辑器 (45 项逐项暴露与编辑) ──
+        ep_tab = QWidget()
+        ep_lay = QVBoxLayout(ep_tab)
+        ep_lay.setContentsMargins(10, 10, 10, 10)
+        ep_lay.setSpacing(8)
+
+        ep_bar = QHBoxLayout()
+        self.cmb_ep_group = QComboBox()
+        self.cmb_ep_group.addItem("全部分组", "")
+        self.cmb_ep_group.currentIndexChanged.connect(self._render_endpoint_table)
+        self.ed_ep_search = QLineEdit()
+        self.ed_ep_search.setPlaceholderText("🔍 按接口名 / URL / AkShare 函数名 / 脚本名筛选...")
+        self.ed_ep_search.textChanged.connect(self._render_endpoint_table)
+        btn_ep_save = QPushButton("💾 保存修改")
+        btn_ep_save.setObjectName("PrimaryBtn")
+        btn_ep_save.clicked.connect(self.save_config)
+        btn_ep_test = QPushButton("⚡ 测试选中接口")
+        btn_ep_test.setObjectName("SuccessBtn")
+        btn_ep_test.clicked.connect(self._test_selected_endpoint)
+        btn_ep_reset_one = QPushButton("↩ 恢复选中默认")
+        btn_ep_reset_one.clicked.connect(self._reset_selected_endpoint)
+        btn_ep_reset_all = QPushButton("↩ 全部恢复默认")
+        btn_ep_reset_all.clicked.connect(self._reset_all_endpoints)
+        for w in (
+            QLabel("分组:"),
+            self.cmb_ep_group,
+            self.ed_ep_search,
+            btn_ep_save,
+            btn_ep_test,
+            btn_ep_reset_one,
+            btn_ep_reset_all,
+        ):
+            ep_bar.addWidget(w)
+        ep_bar.setStretchFactor(self.ed_ep_search, 1)
+        ep_lay.addLayout(ep_bar)
+
+        ep_tip = QLabel(
+            "💡 双击「当前接口地址 / 函数名 / 配置值」列即可直接编辑任意 HTTP URL、AkShare 函数名（如 index_zh_daily_em / interest_rate_lpr_em）、代理或 Token；点击「保存修改」即刻写入 .env 与配置文件并生效于全部采集脚本。"
+        )
+        ep_tip.setWordWrap(True)
+        ep_tip.setStyleSheet("color: #94A3B8; font-size: 12px;")
+        ep_lay.addWidget(ep_tip)
+
+        self.tbl_endpoints = QTableWidget(0, 6)
+        self.tbl_endpoints.setHorizontalHeaderLabels(
+            ["分组", "接口名称", "类型", "当前接口地址 / 函数名 / 配置值（双击编辑）", "状态", "单测"]
+        )
+        self.tbl_endpoints.setAlternatingRowColors(True)
+        self.tbl_endpoints.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tbl_endpoints.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tbl_endpoints.setEditTriggers(
+            QAbstractItemView.EditTrigger.DoubleClicked
+            | QAbstractItemView.EditTrigger.EditKeyPressed
+            | QAbstractItemView.EditTrigger.SelectedClicked
+        )
+        self.tbl_endpoints.verticalHeader().setVisible(False)
+        self.tbl_endpoints.verticalHeader().setDefaultSectionSize(32)
+        hdr_ep = self.tbl_endpoints.horizontalHeader()
+        hdr_ep.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr_ep.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        hdr_ep.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr_ep.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        hdr_ep.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        hdr_ep.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        self.tbl_endpoints.setColumnWidth(1, 240)
+        self.tbl_endpoints.setColumnWidth(5, 76)
+        self.tbl_endpoints.itemChanged.connect(self._on_endpoint_item_changed)
+        ep_lay.addWidget(self.tbl_endpoints, 1)
+
+        self.lbl_ep_status = QLabel("就绪：可双击任意接口值修改，修改后点击「保存修改」生效。")
+        self.lbl_ep_status.setWordWrap(True)
+        self.lbl_ep_status.setStyleSheet("color: #38BDF8; font-size: 12px; padding: 4px 2px;")
+        ep_lay.addWidget(self.lbl_ep_status)
+
+        self.src_tabs.addTab(ep_tab, "🔧 全部数据接口编辑器 (可编辑)")
+
+        # ── Tab 2: 快捷表单配置（与全量编辑器双向同步） ──
         form_scroll = QScrollArea()
         form_scroll.setWidgetResizable(True)
         form_box = QWidget()
@@ -118,6 +217,7 @@ class SourcesPage(QWidget):
             le = QLineEdit()
             if "KEY" in key or "TOKEN" in key:
                 le.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
+            le.textEdited.connect(lambda text, k=key: self._on_form_input_edited(k, text))
             self.src_inputs[key] = le
             btn_single = QPushButton("⚡ 测试此接口")
             btn_single.setFixedWidth(115)
@@ -126,19 +226,232 @@ class SourcesPage(QWidget):
             row_l.addWidget(btn_single)
             form.addRow(label, row_w)
         form_scroll.setWidget(form_box)
-        self.src_tabs.addTab(form_scroll, "数据源配置表单")
+        self.src_tabs.addTab(form_scroll, "🔑 快捷密钥与常用配置")
 
+        # ── Tab 3: 110 项指标映射表 ──
         self.tbl_source_map = make_table(["指标 ID", "指标名称", "经济体", "主数据源", "备用数据源", "状态"])
-        self.src_tabs.addTab(self.tbl_source_map, "110 项指标数据源映射表")
+        self.src_tabs.addTab(self.tbl_source_map, "📋 110 项指标数据源映射表")
 
+        # ── Tab 4: 日志与输出 ──
         self.sources_log = QPlainTextEdit()
         self.sources_log.setReadOnly(True)
-        self.src_tabs.addTab(self.sources_log, "连通性测试 / 增量更新 / doctor 输出")
+        self.src_tabs.addTab(self.sources_log, "📜 连通性测试 / 增量更新 / doctor 输出")
         lay.addWidget(self.src_tabs, 1)
+
+    def _on_form_input_edited(self, key: str, text: str) -> None:
+        val = text.strip()
+        self._endpoint_values[key] = val
+        if key in self._visible_endpoint_ids:
+            row_idx = self._visible_endpoint_ids.index(key)
+            self._updating_ep_table = True
+            try:
+                val_item = self.tbl_endpoints.item(row_idx, 3)
+                if val_item is not None and val_item.text() != val:
+                    val_item.setText(val)
+                self._refresh_row_status_cell(row_idx, key)
+            finally:
+                self._updating_ep_table = False
+
+    def _on_endpoint_item_changed(self, item: QTableWidgetItem) -> None:
+        if self._updating_ep_table or item.column() != 3:
+            return
+        ep_id = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if not ep_id:
+            return
+        new_val = item.text().strip()
+        self._endpoint_values[ep_id] = new_val
+        self._endpoint_status_text.pop(ep_id, None)
+        if ep_id in self.src_inputs and self.src_inputs[ep_id].text().strip() != new_val:
+            self.src_inputs[ep_id].setText(new_val)
+        self._updating_ep_table = True
+        try:
+            self._refresh_row_status_cell(item.row(), ep_id)
+        finally:
+            self._updating_ep_table = False
+        self.lbl_ep_status.setText(f"✏️ 已修改 [{ep_id}]（尚未保存，请点击「保存修改」持久化生效）")
+        self.lbl_ep_status.setStyleSheet("color: #F59E0B; font-size: 12px; padding: 4px 2px;")
+
+    def _refresh_row_status_cell(self, row_idx: int, ep_id: str) -> None:
+        st_item = self.tbl_endpoints.item(row_idx, 4)
+        if st_item is None:
+            return
+        if ep_id in self._endpoint_status_text:
+            txt, color = self._endpoint_status_text[ep_id]
+        else:
+            cur = self._endpoint_values.get(ep_id, "")
+            dflt = self._endpoint_defaults.get(ep_id, "")
+            if cur != dflt:
+                txt, color = "已自定义", "#F59E0B"
+            else:
+                txt, color = "默认", "#94A3B8"
+        st_item.setText(txt)
+        st_item.setForeground(QColor(color))
+
+    def _render_endpoint_table(self) -> None:
+        sel_group = str(self.cmb_ep_group.currentData() or "")
+        kw = self.ed_ep_search.text().strip().lower()
+        filtered: list[dict[str, Any]] = []
+        for row in self._endpoint_rows:
+            if sel_group and row.get("group") != sel_group:
+                continue
+            cur_val = self._endpoint_values.get(row["id"], row.get("value", ""))
+            if kw:
+                hay = " ".join([
+                    str(row.get("id", "")),
+                    str(row.get("group", "")),
+                    str(row.get("name", "")),
+                    str(cur_val),
+                    str(row.get("upstream_target", "")),
+                    str(row.get("used_by", "")),
+                    str(row.get("note", "")),
+                ]).lower()
+                if kw not in hay:
+                    continue
+            filtered.append(row)
+
+        self._updating_ep_table = True
+        try:
+            self.tbl_endpoints.setRowCount(len(filtered))
+            self._visible_endpoint_ids = [r["id"] for r in filtered]
+            ro_flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+            ed_flags = ro_flags | Qt.ItemFlag.ItemIsEditable
+            for r_idx, row in enumerate(filtered):
+                ep_id = str(row["id"])
+                cur_val = self._endpoint_values.get(ep_id, str(row.get("value", "")))
+                tip = (
+                    f"配置键: {ep_id}\n"
+                    f"调用模块: {row.get('used_by', '')}\n"
+                    f"默认接口: {row.get('default_value', '') or '(空)'}\n"
+                    f"说明: {row.get('note', '')}"
+                )
+                c0 = QTableWidgetItem(str(row.get("group", "")))
+                c0.setFlags(ro_flags)
+                c0.setToolTip(tip)
+
+                c1 = QTableWidgetItem(str(row.get("name", "")))
+                c1.setFlags(ro_flags)
+                c1.setToolTip(tip)
+
+                kind = str(row.get("kind", "url"))
+                c2 = QTableWidgetItem(_KIND_BADGES.get(kind, kind))
+                c2.setFlags(ro_flags)
+                c2.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                c2.setForeground(QColor("#38BDF8" if kind == "url" else ("#A78BFA" if kind == "akshare" else "#FBBF24")))
+                c2.setToolTip(tip)
+
+                c3 = QTableWidgetItem(cur_val)
+                c3.setFlags(ed_flags)
+                c3.setData(Qt.ItemDataRole.UserRole, ep_id)
+                c3.setToolTip(f"双击编辑此接口\n{tip}")
+
+                c4 = QTableWidgetItem("")
+                c4.setFlags(ro_flags)
+                c4.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+                self.tbl_endpoints.setItem(r_idx, 0, c0)
+                self.tbl_endpoints.setItem(r_idx, 1, c1)
+                self.tbl_endpoints.setItem(r_idx, 2, c2)
+                self.tbl_endpoints.setItem(r_idx, 3, c3)
+                self.tbl_endpoints.setItem(r_idx, 4, c4)
+                self._refresh_row_status_cell(r_idx, ep_id)
+
+                btn_row = QPushButton("⚡ 测试")
+                btn_row.setFixedHeight(24)
+                btn_row.clicked.connect(
+                    lambda _=False, eid=ep_id, ename=str(row.get("name", ep_id)): self._test_endpoint_by_id(eid, ename)
+                )
+                self.tbl_endpoints.setCellWidget(r_idx, 5, btn_row)
+        finally:
+            self._updating_ep_table = False
+
+        self.src_tabs.setTabText(0, f"🔧 全部数据接口编辑器 ({len(self._endpoint_rows)} 项可编辑)")
+
+    def _selected_endpoint_id(self) -> tuple[str, str]:
+        row = self.tbl_endpoints.currentRow()
+        if 0 <= row < len(self._visible_endpoint_ids):
+            ep_id = self._visible_endpoint_ids[row]
+            name_item = self.tbl_endpoints.item(row, 1)
+            return ep_id, (name_item.text() if name_item else ep_id)
+        return "", ""
+
+    def _test_selected_endpoint(self) -> None:
+        ep_id, ep_name = self._selected_endpoint_id()
+        if not ep_id:
+            self.lbl_ep_status.setText("⚠️ 请先在表格中点击选中要测试的接口行。")
+            self.lbl_ep_status.setStyleSheet("color: #F59E0B; font-size: 12px; padding: 4px 2px;")
+            return
+        self._test_endpoint_by_id(ep_id, ep_name)
+
+    def _test_endpoint_by_id(self, ep_id: str, ep_name: str) -> None:
+        self.save_config()
+        val_snapshot = self._endpoint_values.get(ep_id, "")
+        self.lbl_ep_status.setText(f"⏳ 正在测试 [{ep_name}] ({ep_id}) ...")
+        self.lbl_ep_status.setStyleSheet("color: #38BDF8; font-size: 12px; padding: 4px 2px;")
+        self.sources_log.appendPlainText(f"\n>>> 测试数据接口 [{ep_name}] ({ep_id}) = {val_snapshot or '(空)'}")
+        data_sources = get_data_sources()
+
+        def _job() -> dict[str, Any]:
+            if data_sources and hasattr(data_sources, "test_single_endpoint"):
+                return data_sources.test_single_endpoint(ep_id, value_override=val_snapshot)
+            return {"id": ep_id, "ok": False, "message": "test_single_endpoint 不可用"}
+
+        def _done(res: Any, err: str | None) -> None:
+            if err:
+                ok, msg = False, err
+            elif isinstance(res, dict):
+                ok = bool(res.get("ok"))
+                msg = str(res.get("message") or ("OK" if ok else "失败"))
+            else:
+                ok, msg = False, str(res)
+            icon = "✅" if ok else "❌"
+            self._endpoint_status_text[ep_id] = (f"{icon} 正常" if ok else f"{icon} 异常", "#10B981" if ok else "#F87171")
+            if ep_id in self._visible_endpoint_ids:
+                self._updating_ep_table = True
+                try:
+                    self._refresh_row_status_cell(self._visible_endpoint_ids.index(ep_id), ep_id)
+                finally:
+                    self._updating_ep_table = False
+            self.lbl_ep_status.setText(f"{icon} [{ep_name}] {msg}")
+            self.lbl_ep_status.setStyleSheet(
+                f"color: {'#10B981' if ok else '#F87171'}; font-size: 12px; padding: 4px 2px;"
+            )
+            self.sources_log.appendPlainText(f"{icon} [{ep_name}] {msg}")
+
+        self.ctx.run_bg(f"测试接口 {ep_id}", _job, _done)
+
+    def _reset_selected_endpoint(self) -> None:
+        ep_id, ep_name = self._selected_endpoint_id()
+        if not ep_id:
+            self.lbl_ep_status.setText("⚠️ 请先选中一行再恢复默认。")
+            return
+        dflt = self._endpoint_defaults.get(ep_id, "")
+        self._endpoint_values[ep_id] = dflt
+        self._endpoint_status_text.pop(ep_id, None)
+        if ep_id in self.src_inputs:
+            self.src_inputs[ep_id].setText(dflt)
+        self._render_endpoint_table()
+        self.save_config()
+        self.lbl_ep_status.setText(f"↩ 已将 [{ep_name}] 恢复为默认值并保存: {dflt or '(空)'}")
+        self.lbl_ep_status.setStyleSheet("color: #10B981; font-size: 12px; padding: 4px 2px;")
+
+    def _reset_all_endpoints(self) -> None:
+        for row in self._endpoint_rows:
+            ep_id = str(row["id"])
+            # Preserve user API keys & proxies unless explicitly cleared; reset all URL & AkShare endpoints
+            if row.get("kind") in ("url", "akshare", "switch"):
+                dflt = self._endpoint_defaults.get(ep_id, "")
+                self._endpoint_values[ep_id] = dflt
+                self._endpoint_status_text.pop(ep_id, None)
+                if ep_id in self.src_inputs:
+                    self.src_inputs[ep_id].setText(dflt)
+        self._render_endpoint_table()
+        self.save_config()
+        self.lbl_ep_status.setText("↩ 已将全部 HTTP URL / AkShare 接口恢复为最新内置默认值并保存（已保留个人 API Key 与代理设置）。")
+        self.lbl_ep_status.setStyleSheet("color: #10B981; font-size: 12px; padding: 4px 2px;")
 
     def load_data(self) -> None:
         data_sources = get_data_sources()
-        cfg = {}
+        cfg: dict[str, Any] = {}
         if data_sources and hasattr(data_sources, "load_data_source_config"):
             try:
                 cfg = data_sources.load_data_source_config() or {}
@@ -146,6 +459,27 @@ class SourcesPage(QWidget):
                 cfg = {}
         for k, le in self.src_inputs.items():
             le.setText(str(cfg.get(k) or os.environ.get(k, "")))
+
+        if data_sources and hasattr(data_sources, "list_all_endpoints"):
+            try:
+                self._endpoint_rows = data_sources.list_all_endpoints(cfg) or []
+            except Exception:
+                self._endpoint_rows = []
+            self._endpoint_values = {str(r["id"]): str(r.get("value", "")) for r in self._endpoint_rows}
+            self._endpoint_defaults = {str(r["id"]): str(r.get("default_value", "")) for r in self._endpoint_rows}
+            cur_grp = self.cmb_ep_group.currentData()
+            self.cmb_ep_group.blockSignals(True)
+            try:
+                self.cmb_ep_group.clear()
+                self.cmb_ep_group.addItem("全部分组", "")
+                for grp in dict.fromkeys(str(r.get("group", "")) for r in self._endpoint_rows if r.get("group")):
+                    self.cmb_ep_group.addItem(grp, grp)
+                idx = self.cmb_ep_group.findData(cur_grp)
+                if idx >= 0:
+                    self.cmb_ep_group.setCurrentIndex(idx)
+            finally:
+                self.cmb_ep_group.blockSignals(False)
+            self._render_endpoint_table()
 
         mapping = []
         if data_sources and hasattr(data_sources, "get_registry_source_mapping"):
@@ -165,9 +499,16 @@ class SourcesPage(QWidget):
             ]
             for c, val in enumerate(vals):
                 self.tbl_source_map.setItem(r, c, QTableWidgetItem(str(val)))
+        self._loaded = True
 
     def save_config(self) -> None:
-        vals = {k: le.text().strip() for k, le in self.src_inputs.items()}
+        if not self._loaded:
+            return
+        vals: dict[str, str] = dict(self._endpoint_values)
+        for k, le in self.src_inputs.items():
+            # Keep quick form inputs authoritative if endpoint table didn't load yet
+            if k not in vals:
+                vals[k] = le.text().strip()
         for k, v in vals.items():
             if v:
                 os.environ[k] = v
@@ -176,21 +517,33 @@ class SourcesPage(QWidget):
         data_sources = get_data_sources()
         if data_sources and hasattr(data_sources, "save_data_source_config"):
             try:
-                data_sources.save_data_source_config(vals)
+                saved = data_sources.save_data_source_config(vals)
+                if isinstance(saved, dict):
+                    for k in list(self._endpoint_values.keys()):
+                        if k in saved and isinstance(saved[k], str):
+                            self._endpoint_values[k] = saved[k]
+                            if k in self.src_inputs and self.src_inputs[k].text().strip() != saved[k]:
+                                self.src_inputs[k].setText(saved[k])
             except Exception as exc:
                 self.sources_log.appendPlainText(f"保存失败: {exc}")
+                self.lbl_ep_status.setText(f"❌ 保存失败: {exc}")
+                self.lbl_ep_status.setStyleSheet("color: #F87171; font-size: 12px; padding: 4px 2px;")
                 return
-        self.sources_log.appendPlainText(
-            f"[{datetime.now().strftime('%H:%M:%S')}] 数据源接口配置已持久化保存至 .env 与 data_sources_config.json。"
-        )
+        self._render_endpoint_table()
+        ts = datetime.now().strftime("%H:%M:%S")
+        msg = f"[{ts}] 全量数据接口配置已持久化保存至 .env 与 data_sources_config.json（实时生效）。"
+        self.sources_log.appendPlainText(msg)
+        self.lbl_ep_status.setText(f"✅ {msg}")
+        self.lbl_ep_status.setStyleSheet("color: #10B981; font-size: 12px; padding: 4px 2px;")
 
     def _launch_full_pipeline(self) -> None:
-        self.save_config()
+        if self._loaded:
+            self.save_config()
         self.ctx.start_weekly_pipeline(mode="parallel")
 
     def _test_single_source(self, source_id: str, label: str) -> None:
         self.save_config()
-        self.src_tabs.setCurrentIndex(2)
+        self.src_tabs.setCurrentWidget(self.sources_log)
         self.sources_log.appendPlainText(f"\n>>> 正在单独测试 [{label}] ({source_id})...")
         data_sources = get_data_sources()
 
@@ -213,7 +566,7 @@ class SourcesPage(QWidget):
 
     def test_all_sources(self) -> None:
         self.save_config()
-        self.src_tabs.setCurrentIndex(2)
+        self.src_tabs.setCurrentWidget(self.sources_log)
         self.sources_log.setPlainText("正在探测网络线路并并发测试全部数据源连通性...")
         data_sources = get_data_sources()
 
@@ -235,7 +588,7 @@ class SourcesPage(QWidget):
         )
 
     def _run_source_cmd(self, name: str, cmd: list[str]) -> None:
-        self.src_tabs.setCurrentIndex(2)
+        self.src_tabs.setCurrentWidget(self.sources_log)
         self.sources_log.setPlainText(f"正在后台运行 {name} ...")
         cancel_ev = self.ctx.new_cancel_event()
 
@@ -261,8 +614,10 @@ class SourcesPage(QWidget):
     def run_macro_update_with_progress(self) -> None:
         if self._inc_cancel is not None:
             return
+        if self._loaded:
+            self.save_config()
         group_key = self.cmb_src_group.currentData() or "all"
-        self.src_tabs.setCurrentIndex(2)
+        self.src_tabs.setCurrentWidget(self.sources_log)
         self.src_progress.setValue(0)
         self.lbl_src_prog.setText("正在准备增量更新...")
         self.sources_log.appendPlainText(f"\n>>> 开始增量更新 (分组: {group_key})...")

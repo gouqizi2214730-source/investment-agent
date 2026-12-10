@@ -157,8 +157,23 @@ def patch_proxy_bypass_compat() -> None:
         pass
 
 
+def _rewrite_url_arg(url_or_req: Any) -> Any:
+    try:
+        from ia_desktop.sources.endpoints import rewrite_endpoint_url
+    except Exception:
+        return url_or_req
+    if isinstance(url_or_req, str):
+        return rewrite_endpoint_url(url_or_req)
+    if isinstance(url_or_req, urllib.request.Request):
+        orig = url_or_req.full_url
+        rewritten = rewrite_endpoint_url(orig)
+        if rewritten != orig:
+            url_or_req.full_url = rewritten
+    return url_or_req
+
+
 def patch_ssl_compat() -> None:
-    """Ensure ``urllib.request.urlopen`` and ``requests.Session.request`` never hang infinitely and fall back cleanly on missing CA certs."""
+    """Ensure ``urllib.request.urlopen`` and ``requests.Session.request`` honor endpoint overrides, timeouts, and CA fallbacks."""
     if socket.getdefaulttimeout() is None:
         socket.setdefaulttimeout(DEFAULT_NETWORK_TIMEOUT)
     orig_urlopen = urllib.request.urlopen
@@ -175,6 +190,7 @@ def patch_ssl_compat() -> None:
             cadefault: bool = False,
             context: Any = None,
         ) -> Any:
+            url = _rewrite_url_arg(url)
             kwargs: dict[str, Any] = {}
             # Prevent infinite hangs when callers like feedparser.parse(url) omit timeout
             if timeout is ... or timeout is None:
@@ -203,6 +219,7 @@ def patch_ssl_compat() -> None:
         orig_sess_req = requests.Session.request
         if not getattr(orig_sess_req, "_ia_timeout_patched", False):
             def _safe_session_request(self: Any, method: Any, url: Any, *args: Any, **kwargs: Any) -> Any:
+                url = _rewrite_url_arg(url)
                 # urllib3 resets socket timeout to None when callers like akshare omit timeout
                 if len(args) < 7 and kwargs.get("timeout") is None:
                     kwargs["timeout"] = DEFAULT_NETWORK_TIMEOUT
@@ -452,6 +469,36 @@ def patch_frozen_scripts_loader(base: Path | None = None, *, force: bool = False
     return installed
 
 
+_TUSHARE_AUTH_FAILED: bool = False
+_TUSHARE_INDEX_DAILY_DISABLED: bool = False
+_TUSHARE_AUTH_FAIL_MARKERS: tuple[str, ...] = (
+    "您的token",
+    "token不对",
+    "token无效",
+    "请设置tushare",
+    "invalid token",
+)
+_TUSHARE_PERM_FAIL_MARKERS: tuple[str, ...] = (
+    "每天最多访问",
+    "没有接口访问权限",
+)
+_AKSHARE_ORIGINALS: dict[str, Any] = {}
+_LPR_COLUMN_ALIASES: dict[str, str] = {
+    "日期": "TRADE_DATE",
+    "1年期LPR": "LPR1Y",
+    "5年期以上LPR": "LPR5Y",
+    "短期贷款利率": "RATE_1",
+    "中长期贷款利率": "RATE_2",
+}
+
+
+def reset_tushare_circuit_breaker() -> None:
+    """Reset in-process Tushare circuit breaker state (called after saving updated config)."""
+    global _TUSHARE_AUTH_FAILED, _TUSHARE_INDEX_DAILY_DISABLED
+    _TUSHARE_AUTH_FAILED = False
+    _TUSHARE_INDEX_DAILY_DISABLED = False
+
+
 def _has_tushare_credentials() -> bool:
     """Return True when a Tushare Pro token is configured in env or standard user credential files."""
     if os.environ.get("TUSHARE_TOKEN", "").strip():
@@ -465,8 +512,12 @@ def _has_tushare_credentials() -> bool:
     return False
 
 
+def _should_skip_tushare_sleep() -> bool:
+    return _TUSHARE_AUTH_FAILED or _TUSHARE_INDEX_DAILY_DISABLED or not _has_tushare_credentials()
+
+
 def patch_tushare_no_token_sleep_bypass() -> None:
-    """Skip pointless 61s Tushare ``_index_daily`` rate-limit sleeps in ``china_market_collector.py`` when no token exists."""
+    """Skip pointless 61s Tushare ``_index_daily`` rate-limit sleeps when no valid token or quota exists."""
     orig_sleep = time.sleep
     if getattr(orig_sleep, "_ia_tushare_sleep_patched", False):
         return
@@ -474,7 +525,7 @@ def patch_tushare_no_token_sleep_bypass() -> None:
 
     def _smart_sleep(secs: float) -> None:
         nonlocal announced
-        if secs >= 10.0 and not _has_tushare_credentials():
+        if secs >= 10.0 and _should_skip_tushare_sleep():
             should_skip = False
             try:
                 caller = sys._getframe(1)
@@ -486,14 +537,19 @@ def patch_tushare_no_token_sleep_bypass() -> None:
             if should_skip:
                 if not announced:
                     announced = True
+                    reason_cn = (
+                        "Tushare Token 无效或配额已满"
+                        if (_TUSHARE_AUTH_FAILED or _TUSHARE_INDEX_DAILY_DISABLED)
+                        else "未配置 TUSHARE_TOKEN"
+                    )
                     try:
                         print(
-                            "  [fast-fallback] 未配置 TUSHARE_TOKEN，自动跳过 61s Tushare 限流空等，直转免费东财/腾讯备源",
+                            f"  [fast-fallback] {reason_cn}，自动跳过后续 61s Tushare 限流空等，直转免费东财/腾讯备源",
                             flush=True,
                         )
                     except Exception:
                         try:
-                            print("  [fast-fallback] TUSHARE_TOKEN empty, skipping 61s Tushare sleep", flush=True)
+                            print("  [fast-fallback] Tushare unavailable, skipping 61s Tushare sleep", flush=True)
                         except Exception:
                             pass
                 return
@@ -503,8 +559,179 @@ def patch_tushare_no_token_sleep_bypass() -> None:
     time.sleep = _smart_sleep
 
 
+def _wrap_lpr_df_compat(fn: Any) -> Any:
+    def _lpr_compat(*args: Any, **kwargs: Any) -> Any:
+        df = fn(*args, **kwargs)
+        if df is not None and hasattr(df, "columns"):
+            try:
+                cols = set(df.columns)
+                for new_col, old_col in _LPR_COLUMN_ALIASES.items():
+                    if new_col in cols and old_col not in cols:
+                        df[old_col] = df[new_col]
+            except Exception:
+                pass
+        return df
+
+    setattr(_lpr_compat, "_ia_ak_wrapped", True)
+    return _lpr_compat
+
+
+def apply_akshare_compat(ak_mod: Any, cfg: dict[str, Any] | None = None) -> None:
+    """Bind AkShare 1.20.x renamed functions & user-editable API overrides onto ``akshare``."""
+    from ia_desktop.sources.endpoints import get_akshare_function_map
+
+    fn_map = get_akshare_function_map(cfg)
+    mod_dict = getattr(ak_mod, "__dict__", {})
+    for name in set(fn_map.keys()) | set(fn_map.values()):
+        if name not in _AKSHARE_ORIGINALS and name in mod_dict:
+            obj = mod_dict[name]
+            if callable(obj) and not getattr(obj, "_ia_ak_wrapped", False):
+                _AKSHARE_ORIGINALS[name] = obj
+
+    for upstream_name, target_name in fn_map.items():
+        target_fn = _AKSHARE_ORIGINALS.get(target_name)
+        if target_fn is None:
+            try:
+                cand = getattr(ak_mod, target_name)
+                if callable(cand) and not getattr(cand, "_ia_ak_wrapped", False):
+                    _AKSHARE_ORIGINALS[target_name] = cand
+                    target_fn = cand
+            except Exception:
+                target_fn = None
+        if target_fn is None:
+            continue
+        if upstream_name == "macro_china_lpr":
+            setattr(ak_mod, upstream_name, _wrap_lpr_df_compat(target_fn))
+        elif upstream_name != target_name or upstream_name not in mod_dict:
+            setattr(ak_mod, upstream_name, target_fn)
+
+
+def apply_tushare_compat(ts_mod: Any) -> None:
+    """Wrap ``tushare.pro_api`` to trip the fast circuit breaker on permanent auth/token/daily-quota errors."""
+    orig_pro_api = getattr(ts_mod, "pro_api", None)
+    if not callable(orig_pro_api) or getattr(orig_pro_api, "_ia_ts_patched", False):
+        return
+
+    def _wrap_client(client: Any) -> Any:
+        orig_query = getattr(client, "query", None)
+        if not callable(orig_query) or getattr(orig_query, "_ia_ts_query_patched", False):
+            return client
+
+        def _guarded_query(api_name: str, fields: str = "", **kwargs: Any) -> Any:
+            global _TUSHARE_AUTH_FAILED, _TUSHARE_INDEX_DAILY_DISABLED
+            if _TUSHARE_AUTH_FAILED:
+                raise RuntimeError("Tushare token 无效（已熔断，跳过重复请求直转免费源）")
+            if _TUSHARE_INDEX_DAILY_DISABLED and api_name == "index_daily":
+                raise RuntimeError("Tushare index_daily 配额/权限不足（已熔断，直转免费源）")
+            try:
+                return orig_query(api_name, fields, **kwargs)
+            except Exception as exc:
+                msg = str(exc)
+                low = msg.lower()
+                if any(m in msg or m in low for m in _TUSHARE_AUTH_FAIL_MARKERS):
+                    _TUSHARE_AUTH_FAILED = True
+                elif api_name == "index_daily" and any(m in msg for m in _TUSHARE_PERM_FAIL_MARKERS):
+                    _TUSHARE_INDEX_DAILY_DISABLED = True
+                raise
+
+        setattr(_guarded_query, "_ia_ts_query_patched", True)
+        try:
+            client.query = _guarded_query
+        except Exception:
+            pass
+        return client
+
+    def _patched_pro_api(*args: Any, **kwargs: Any) -> Any:
+        global _TUSHARE_AUTH_FAILED
+        try:
+            return _wrap_client(orig_pro_api(*args, **kwargs))
+        except Exception as exc:
+            msg = str(exc)
+            if any(m in msg or m in msg.lower() for m in _TUSHARE_AUTH_FAIL_MARKERS):
+                _TUSHARE_AUTH_FAILED = True
+            raise
+
+    setattr(_patched_pro_api, "_ia_ts_patched", True)
+    ts_mod.pro_api = _patched_pro_api
+
+
+class _LazyModulePatchFinder(importlib.abc.MetaPathFinder):
+    """Apply post-import runtime compatibility hooks lazily when target third-party modules are imported."""
+
+    def __init__(self, hooks: dict[str, Any]) -> None:
+        self._hooks = hooks
+        self._in_progress: set[str] = set()
+
+    def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
+        del path, target
+        if fullname not in self._hooks or fullname in self._in_progress:
+            return None
+        self._in_progress.add(fullname)
+        try:
+            spec = importlib.util.find_spec(fullname)
+        finally:
+            self._in_progress.discard(fullname)
+        if spec is None or spec.loader is None:
+            return None
+        orig_loader = spec.loader
+        hook = self._hooks[fullname]
+
+        class _ProxyLoader:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def create_module(self, s: Any) -> Any:
+                return self._inner.create_module(s) if hasattr(self._inner, "create_module") else None
+
+            def exec_module(self, module: Any) -> None:
+                self._inner.exec_module(module)
+                try:
+                    hook(module)
+                except Exception:
+                    pass
+
+            def __getattr__(self, item: str) -> Any:
+                return getattr(self._inner, item)
+
+        spec.loader = _ProxyLoader(orig_loader)  # type: ignore[assignment]
+        return spec
+
+
+def patch_akshare_and_tushare_compat() -> None:
+    """Install lazy post-import hooks for ``akshare`` and ``tushare`` and patch already-loaded modules immediately."""
+    if "akshare" in sys.modules:
+        try:
+            apply_akshare_compat(sys.modules["akshare"])
+        except Exception:
+            pass
+    if "tushare" in sys.modules:
+        try:
+            apply_tushare_compat(sys.modules["tushare"])
+        except Exception:
+            pass
+    if not any(isinstance(f, _LazyModulePatchFinder) for f in sys.meta_path):
+        sys.meta_path.insert(
+            0,
+            _LazyModulePatchFinder({"akshare": apply_akshare_compat, "tushare": apply_tushare_compat}),
+        )
+    try:
+        from ia_desktop.core.config import register_config_saved_hook
+
+        def _on_cfg_saved() -> None:
+            reset_tushare_circuit_breaker()
+            if "akshare" in sys.modules:
+                try:
+                    apply_akshare_compat(sys.modules["akshare"])
+                except Exception:
+                    pass
+
+        register_config_saved_hook(_on_cfg_saved)
+    except Exception:
+        pass
+
+
 def patch_frozen_subprocess() -> None:
-    """Rewrite ``[sys.executable, 'script.py', ...]`` calls inside PyInstaller builds to ``--mode`` flags."""
+    """Rewrite ``[sys.executable, 'script.py', ...]`` calls inside PyInstaller builds to ``--mode`` flags and rewrite custom curl URLs."""
     if not getattr(sys, "frozen", False):
         return
     orig_run = subprocess.run
@@ -525,6 +752,16 @@ def patch_frozen_subprocess() -> None:
                 if os.path.basename(second) == "ia_cli.py":
                     return [sys.executable, "--mode", "cli", *[str(x) for x in cmd_args[2:]]]
                 return [sys.executable, "--mode", "script", second, *[str(x) for x in cmd_args[2:]]]
+            if os.path.basename(first).lower() in ("curl", "curl.exe"):
+                try:
+                    from ia_desktop.sources.endpoints import rewrite_endpoint_url
+
+                    return [
+                        rewrite_endpoint_url(a) if isinstance(a, str) and a.startswith(("http://", "https://")) else a
+                        for a in cmd_args
+                    ]
+                except Exception:
+                    pass
         return cmd_args
 
     def _apply_defaults(kwargs: dict[str, Any]) -> None:
@@ -598,6 +835,7 @@ def install_runtime_patches() -> Path:
     enable_windows_hidpi()
     base = setup_import_paths()
     patch_frozen_scripts_loader(base)
+    patch_akshare_and_tushare_compat()
     patch_frozen_subprocess()
     hydrate_saved_env_defaults()
     return base

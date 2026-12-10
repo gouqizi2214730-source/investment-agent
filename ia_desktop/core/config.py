@@ -8,6 +8,7 @@ from typing import Any, Callable
 
 from ia_desktop.core import paths
 from ia_desktop.core.storage import atomic_write_json, parse_env_file, read_json_file, write_env_file
+from ia_desktop.sources.endpoints import ENDPOINT_DEFAULTS
 
 BASE_DIR: Path = paths.BASE_DIR
 ROOT_DIR: Path = paths.ROOT_DIR
@@ -15,6 +16,7 @@ USER_DATA_DIR: Path = paths.USER_DATA_DIR
 CONFIG_FILE: Path = paths.DATA_SOURCES_CONFIG_FILE
 
 DEFAULT_SOURCE_CONFIG: dict[str, Any] = {
+    **ENDPOINT_DEFAULTS,
     "FRED_API_KEY": "",
     "FRED_BASE_URL": "https://api.stlouisfed.org/fred",
     "TUSHARE_TOKEN": "",
@@ -127,7 +129,15 @@ def _merge_llm_env_for_dotenv(cfg: dict[str, Any]) -> dict[str, Any]:
 def save_data_source_config(new_cfg: dict[str, Any]) -> dict[str, Any]:
     """Persist data-source configuration atomically to JSON and ``.env`` and sync ``os.environ``."""
     cfg = load_data_source_config()
-    cfg.update(new_cfg)
+    for k, v in new_cfg.items():
+        if isinstance(v, str):
+            cleaned = v.strip()
+            if not cleaned and k in DEFAULT_SOURCE_CONFIG and k not in _CLEARABLE_KEYS:
+                cfg[k] = DEFAULT_SOURCE_CONFIG[k]
+            else:
+                cfg[k] = cleaned
+        else:
+            cfg[k] = v
     if ("YAHOO_PROXY" in new_cfg or "GLOBAL_PROXY" in new_cfg) and "YF_PROXY" not in new_cfg:
         cfg["YF_PROXY"] = ""
     cfg["YF_PROXY"] = _derive_yf_proxy(cfg)
@@ -152,9 +162,9 @@ def save_data_source_config(new_cfg: dict[str, Any]) -> dict[str, Any]:
 
     for k, v in cfg.items():
         if isinstance(v, str):
-            if v or k not in _PROXY_KEYS:
+            if v:
                 os.environ[k] = v
-            else:
+            elif k in _CLEARABLE_KEYS or k in _PROXY_KEYS:
                 os.environ.pop(k, None)
     return cfg
 

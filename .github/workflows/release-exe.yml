@@ -114,6 +114,7 @@ jobs:
             --hidden-import urllib3.contrib.socks \
             --hidden-import yfinance --collect-submodules yfinance --collect-data yfinance \
             --hidden-import akshare --collect-data akshare \
+            --hidden-import py_mini_racer --collect-all py_mini_racer \
             --hidden-import tushare --collect-data tushare \
             --hidden-import fredapi \
             --hidden-import finnhub \

@@ -416,6 +416,119 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
         _time.sleep(0.02)
         self.assertGreaterEqual(_time.monotonic() - t1, 0.01)
 
+    def test_editable_endpoint_catalog_url_rewrite_and_akshare_120_compat(self):
+        import types
+        from ia_desktop.core import compat
+        from ia_desktop.sources import endpoints
+
+        self.assertGreaterEqual(len(endpoints.ENDPOINT_CATALOG), 40)
+        self.assertEqual(len(endpoints.ENDPOINT_CATALOG), len(endpoints.ENDPOINT_BY_ID))
+        self.assertTrue(hasattr(data_sources, "list_all_endpoints"))
+        self.assertTrue(hasattr(data_sources, "test_single_endpoint"))
+
+        # URL override rewriting (exact & prefix)
+        custom_cfg = {
+            "EP_BBK_BUND_10Y": "https://mirror.example/bbk/WU3146.csv",
+            "EP_YAHOO_BASE": "https://yahoo-mirror.example",
+        }
+        self.assertEqual(
+            endpoints.rewrite_endpoint_url(
+                "https://api.bundesbank.de/timeseries/rest/data/BBK01/WU3146?format=csv",
+                cfg=custom_cfg,
+            ),
+            "https://mirror.example/bbk/WU3146.csv",
+        )
+        self.assertEqual(
+            endpoints.rewrite_endpoint_url(
+                "https://query1.finance.yahoo.com/v8/finance/chart/%5EGSPC?range=5d",
+                cfg=custom_cfg,
+            ),
+            "https://yahoo-mirror.example/v8/finance/chart/%5EGSPC?range=5d",
+        )
+
+        # AkShare 1.20.x rename routing + LPR Chinese->English column bridge + user override
+        class _FakeDF(dict):
+            @property
+            def columns(self):
+                return list(self.keys())
+
+        fake_ak = types.ModuleType("akshare")
+        setattr(fake_ak, "index_zh_daily_em", lambda symbol="": f"em:{symbol}")
+        setattr(fake_ak, "index_zh_daily_tx", lambda symbol="": f"tx:{symbol}")
+        setattr(fake_ak, "index_hk_daily_em", lambda symbol="": f"hk_em:{symbol}")
+        setattr(fake_ak, "index_hk_daily_sina", lambda symbol="": f"hk_sina:{symbol}")
+        setattr(
+            fake_ak,
+            "interest_rate_lpr_em",
+            lambda: _FakeDF({"日期": ["2026-11-20"], "1年期LPR": [3.0], "5年期以上LPR": [3.5]}),
+        )
+
+        saved_orig = dict(compat._AKSHARE_ORIGINALS)
+        compat._AKSHARE_ORIGINALS.clear()
+        try:
+            compat.apply_akshare_compat(fake_ak, cfg={})
+            self.assertEqual(fake_ak.stock_zh_index_daily_em(symbol="sh000001"), "em:sh000001")
+            self.assertEqual(fake_ak.stock_hk_index_daily_em(symbol="HSAHP"), "hk_em:HSAHP")
+            self.assertEqual(fake_ak.stock_hk_index_daily_sina(symbol="HSAHP"), "hk_sina:HSAHP")
+            lpr_df = fake_ak.macro_china_lpr()
+            self.assertEqual(lpr_df["TRADE_DATE"], ["2026-11-20"])
+            self.assertEqual(lpr_df["LPR1Y"], [3.0])
+            self.assertEqual(lpr_df["LPR5Y"], [3.5])
+
+            # User edits AK_INDEX_DAILY_EM in GUI to index_zh_daily_tx
+            compat.apply_akshare_compat(fake_ak, cfg={"AK_INDEX_DAILY_EM": "index_zh_daily_tx"})
+            self.assertEqual(fake_ak.stock_zh_index_daily_em(symbol="sh000001"), "tx:sh000001")
+        finally:
+            compat._AKSHARE_ORIGINALS.clear()
+            compat._AKSHARE_ORIGINALS.update(saved_orig)
+
+    def test_tushare_invalid_token_trips_circuit_breaker_and_skips_61s_sleeps(self):
+        import time as _time
+        import types
+        from ia_desktop.core import compat
+
+        compat.reset_tushare_circuit_breaker()
+        compat.patch_tushare_no_token_sleep_bypass()
+
+        class _FakeClient:
+            def __init__(self):
+                self.calls = 0
+
+            def query(self, api_name, fields="", **kwargs):
+                self.calls += 1
+                raise Exception("您的token不对，请确认。")
+
+        fake_client = _FakeClient()
+        fake_ts = types.ModuleType("tushare")
+        setattr(fake_ts, "pro_api", lambda token="": fake_client)
+        compat.apply_tushare_compat(fake_ts)
+
+        try:
+            pro = fake_ts.pro_api("bad-token")
+            with self.assertRaises(Exception):
+                pro.query("index_daily", ts_code="000001.SH")
+            self.assertEqual(fake_client.calls, 1)
+            self.assertTrue(compat._TUSHARE_AUTH_FAILED)
+
+            # Second call fails fast without hitting upstream again
+            with self.assertRaises(RuntimeError):
+                pro.query("index_daily", ts_code="399001.SZ")
+            self.assertEqual(fake_client.calls, 1)
+
+            # And _index_daily 61s sleep is immediately skipped even when TUSHARE_TOKEN is non-empty!
+            ns: dict[str, object] = {"time": _time}
+            exec(compile("def _index_daily():\n    time.sleep(61.0)\n", "/tmp/scripts/china_market_collector.py", "exec"), ns)
+            with mock.patch.object(compat, "_has_tushare_credentials", return_value=True):
+                t0 = _time.monotonic()
+                ns["_index_daily"]()  # type: ignore[operator]
+                self.assertLess(_time.monotonic() - t0, 2.0)
+        finally:
+            compat.reset_tushare_circuit_breaker()
+
+    def test_release_workflow_collects_py_mini_racer_for_legu_valuation(self):
+        wf = (ROOT / ".github/workflows/release-exe.yml").read_text(encoding="utf-8")
+        self.assertIn("--collect-all py_mini_racer", wf)
+
     def test_format_cli_output_formats_ia_cli_envelope_and_preserves_plain_text(self):
         from ia_desktop.ui.bridge import format_cli_output
 

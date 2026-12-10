@@ -121,31 +121,66 @@ def test_data_source(source_id: str) -> dict[str, Any]:
     if source_id == "akshare":
         patch_pyarrow_compat()
         try:
-            import akshare as ak  # noqa: F401
+            from ia_desktop.core.compat import apply_akshare_compat
+            import akshare as ak  # type: ignore
+
+            apply_akshare_compat(ak)
             ver = getattr(ak, "__version__", "installed")
-            return {"id": source_id, "ok": True, "status": 200, "message": f"OK (200) — AkShare ({ver}) 模块与 pyarrow 兼容层就绪，中国央行/A股/港股免密钥采集可用"}
+            idx_ok = callable(getattr(ak, "stock_zh_index_daily_em", None))
+            lpr_ok = callable(getattr(ak, "macro_china_lpr", None))
+            return {
+                "id": source_id,
+                "ok": True,
+                "status": 200,
+                "message": f"OK (200) — AkShare ({ver}) 就绪（1.20.x 兼容路由: A股指数={'✓' if idx_ok else '✗'}, LPR={'✓' if lpr_ok else '✗'}）",
+            }
         except Exception as exc:
             return {"id": source_id, "ok": False, "status": 500, "message": f"akshare error: {exc}"}
 
     if source_id == "yfinance":
-        url = "https://query1.finance.yahoo.com/v8/finance/chart/%5EGSPC?interval=1d&range=5d"
+        base = str(cfg.get("EP_YAHOO_BASE") or "https://query1.finance.yahoo.com").strip().rstrip("/")
+        url = f"{base}/v8/finance/chart/%5EGSPC?interval=1d&range=5d"
         ok, code, msg = transport.probe_http(url, headers={"User-Agent": transport.APP_UA})
         return {"id": source_id, "ok": ok, "status": code, "message": msg}
 
     if source_id == "tushare":
-        has_tok = bool(cfg.get("TUSHARE_TOKEN", "").strip())
-        return {
-            "id": source_id,
-            "ok": True,
-            "status": 200,
-            "message": "Token configured (Tushare Pro 已就绪)" if has_tok else "OK (未配 Token 时自动由 AkShare 免费通道承接中国宏观与A股港股数据)",
-        }
+        tok = cfg.get("TUSHARE_TOKEN", "").strip()
+        if not tok:
+            return {
+                "id": source_id,
+                "ok": True,
+                "status": 200,
+                "message": "OK (未配 Token，自动跳过 61s 限流空等并由 AkShare 免费通道承接中国A股/港股/宏观数据)",
+            }
+        try:
+            import requests
+
+            sess = requests.Session()
+            sess.trust_env = False
+            resp = sess.post(
+                "https://api.tushare.pro",
+                json={"api_name": "trade_cal", "token": tok, "params": {"exchange": "SSE", "start_date": "20260101", "end_date": "20260105"}, "fields": "cal_date"},
+                timeout=12.0,
+            )
+            data = resp.json()
+            if data.get("code") == 0:
+                return {"id": source_id, "ok": True, "status": 200, "message": "OK (200) — Tushare Pro Token 校验通过"}
+            err_msg = str(data.get("msg") or f"code={data.get('code')}")
+            return {
+                "id": source_id,
+                "ok": False,
+                "status": 401,
+                "message": f"Tushare Token 校验失败: {err_msg}（建议清空 Token 以免触发限流并直接走免费 AkShare 通道）",
+            }
+        except Exception as exc:
+            return {"id": source_id, "ok": False, "status": 500, "message": f"Tushare Token 校验异常: {exc}"}
 
     if source_id == "finnhub":
         key = cfg.get("FINNHUB_API_KEY", "").strip()
         if not key:
             return {"id": source_id, "ok": True, "status": 200, "message": "OK (可选增强源，未配置 Key 时使用 Yahoo Finance / 美联储官方主源)"}
-        url = f"https://finnhub.io/api/v1/quote?symbol=SPY&token={urllib.parse.quote(key)}"
+        base = str(cfg.get("EP_FINNHUB_BASE") or "https://finnhub.io/api/v1").strip().rstrip("/")
+        url = f"{base}/quote?symbol=SPY&token={urllib.parse.quote(key)}"
         ok, code, msg = transport.probe_http(url)
         return {"id": source_id, "ok": ok, "status": code, "message": msg}
 
