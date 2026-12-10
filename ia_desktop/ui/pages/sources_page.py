@@ -240,7 +240,8 @@ class SourcesPage(QWidget):
         cancel_ev = self.ctx.new_cancel_event()
 
         def _job() -> str:
-            res = run_subprocess(cmd, timeout=180.0, cancel_event=cancel_ev)
+            cmd_timeout = 900.0 if any("china_market_collector" in str(a) for a in cmd) else 180.0
+            res = run_subprocess(cmd, timeout=cmd_timeout, cancel_event=cancel_ev)
             formatted = format_cli_output(res.output)
             return f"[Exit Code: {res.returncode} | 耗时 {res.elapsed_sec:.1f}s]\n{formatted}".strip()
 
@@ -270,10 +271,14 @@ class SourcesPage(QWidget):
         self._inc_cancel = cancel_ev
         self.btn_inc.setEnabled(False)
         self.btn_inc_stop.setEnabled(True)
+        streamed = False
 
         def _job() -> str:
+            nonlocal streamed
             if data_sources and hasattr(data_sources, "run_macro_update_with_progress"):
                 def _cb(*args) -> None:
+                    nonlocal streamed
+                    streamed = True
                     if len(args) >= 2 and isinstance(args[0], (int, float)):
                         pct, msg = int(args[0]), str(args[1])
                     elif len(args) >= 3 and isinstance(args[0], (int, float)) and isinstance(args[1], (int, float)):
@@ -297,7 +302,7 @@ class SourcesPage(QWidget):
             self.btn_inc_stop.setEnabled(False)
             if err:
                 self.sources_log.appendPlainText(f"❌ 增量更新异常: {err}")
-            elif out:
+            elif out and not streamed:
                 self.sources_log.appendPlainText(out)
             self.ctx.refresh_macro()
 

@@ -70,7 +70,7 @@ class PipelineRunSummary:
 
 DEFAULT_WEEKLY_STEPS: tuple[PipelineStepDef, ...] = (
     PipelineStepDef("1/15 全球市场数据采集", "global_market_collector.py", True, (), 180.0),
-    PipelineStepDef("2/15 A股港股数据采集", "china_market_collector.py", True, (), 180.0),
+    PipelineStepDef("2/15 A股港股数据采集", "china_market_collector.py", True, (), 900.0),
     PipelineStepDef("3/15 宏观数据采集", "macro_collector.py", True, (), 180.0),
     PipelineStepDef("4/15 新闻采集与分析", "news_collector.py", False, (), 105.0),
     PipelineStepDef("5/15 利率预期与实体经济", "rate_expectations.py", True, (), 180.0),
@@ -131,7 +131,9 @@ def discover_weekly_steps(root: Path | None = None) -> list[PipelineStepDef]:
                                 continue
                             deps = tuple(_eval_simple_list_expr(item.elts[3], list_env)) if len(item.elts) >= 4 else ()
                             timeout = 180.0 if s_crit else 105.0
-                            if s_script in ("macro_scorecard.py", "correlation_calculator.py", "data_assembler.py", "data_validator.py", "data_retention.py"):
+                            if s_script == "china_market_collector.py":
+                                timeout = 900.0
+                            elif s_script in ("macro_scorecard.py", "correlation_calculator.py", "data_assembler.py", "data_validator.py", "data_retention.py"):
                                 timeout = 120.0
                             parsed.append(PipelineStepDef(s_name, s_script, s_crit, deps, timeout))
                         if len(parsed) >= 5:

@@ -1,12 +1,18 @@
-"""Runtime compatibility patches for frozen Windows builds (pyarrow, SSL/timeouts, proxy bypass, FRED zero-key, HiDPI, stdio, subprocess)."""
+"""Runtime compatibility patches for frozen Windows builds (pyarrow, fcntl, disk scripts, SSL/timeouts, proxy bypass, FRED zero-key, Tushare fast fallback, HiDPI, stdio, subprocess)."""
 from __future__ import annotations
 
 import ctypes
+import errno
+import importlib.abc
+import importlib.util
 import os
 import socket
 import ssl
 import subprocess
 import sys
+import threading
+import time
+import types
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -28,6 +34,92 @@ def patch_pyarrow_compat() -> None:
             sys.modules["pyarrow"] = None  # type: ignore[assignment]
     except Exception:
         sys.modules["pyarrow"] = None  # type: ignore[assignment]
+
+
+def _build_windows_fcntl_module(msvcrt_mod: Any = None) -> types.ModuleType:
+    """Construct a Windows-compatible ``fcntl`` shim backed by ``msvcrt.locking``."""
+    mod = types.ModuleType("fcntl")
+    lock_sh = 1
+    lock_ex = 2
+    lock_nb = 4
+    lock_un = 8
+    setattr(mod, "LOCK_SH", lock_sh)
+    setattr(mod, "LOCK_EX", lock_ex)
+    setattr(mod, "LOCK_NB", lock_nb)
+    setattr(mod, "LOCK_UN", lock_un)
+    guard = threading.RLock()
+
+    def _resolve_msvcrt() -> Any:
+        if msvcrt_mod is not None:
+            return msvcrt_mod
+        try:
+            import msvcrt as _msvcrt  # type: ignore[import-not-found]
+            return _msvcrt
+        except Exception:
+            return None
+
+    def _flock(fd: Any, operation: int) -> None:
+        fd_num = fd.fileno() if hasattr(fd, "fileno") else int(fd)
+        ms = _resolve_msvcrt()
+        if ms is None:
+            return
+        with guard:
+            try:
+                orig_pos: int | None = os.lseek(fd_num, 0, os.SEEK_CUR)
+            except OSError:
+                orig_pos = None
+            try:
+                try:
+                    os.lseek(fd_num, 0, os.SEEK_SET)
+                except OSError:
+                    pass
+                if operation & lock_un:
+                    try:
+                        ms.locking(fd_num, ms.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+                elif operation & lock_nb:
+                    try:
+                        ms.locking(fd_num, ms.LK_NBLCK, 1)
+                    except OSError as exc:
+                        raise BlockingIOError(errno.EAGAIN, str(exc)) from exc
+                else:
+                    deadline = time.monotonic() + 30.0
+                    while True:
+                        try:
+                            ms.locking(fd_num, ms.LK_LOCK, 1)
+                            break
+                        except OSError as exc:
+                            if getattr(exc, "errno", None) == errno.EDEADLK and time.monotonic() < deadline:
+                                time.sleep(0.05)
+                                continue
+                            raise
+            finally:
+                if orig_pos is not None:
+                    try:
+                        os.lseek(fd_num, orig_pos, os.SEEK_SET)
+                    except OSError:
+                        pass
+
+    def _lockf(fd: Any, cmd: int, length: int = 0, start: int = 0, whence: int = 0) -> None:
+        del length, start, whence
+        _flock(fd, cmd)
+
+    setattr(mod, "flock", _flock)
+    setattr(mod, "lockf", _lockf)
+    setattr(mod, "_ia_windows_shim", True)
+    return mod
+
+
+def patch_fcntl_compat() -> None:
+    """Provide a Windows ``fcntl`` shim when the Unix stdlib module is absent (needed by ``news_provenance.py``)."""
+    if "fcntl" in sys.modules:
+        return
+    try:
+        import fcntl as _fcntl  # noqa: F401
+        return
+    except ImportError:
+        sys.modules["fcntl"] = _build_windows_fcntl_module()
 
 
 def create_ssl_contexts() -> tuple[ssl.SSLContext, ssl.SSLContext]:
@@ -66,45 +158,60 @@ def patch_proxy_bypass_compat() -> None:
 
 
 def patch_ssl_compat() -> None:
-    """Ensure ``urllib.request.urlopen`` never hangs infinitely (e.g. ``feedparser.parse``) and falls back cleanly on missing CA certs."""
+    """Ensure ``urllib.request.urlopen`` and ``requests.Session.request`` never hang infinitely and fall back cleanly on missing CA certs."""
     if socket.getdefaulttimeout() is None:
         socket.setdefaulttimeout(DEFAULT_NETWORK_TIMEOUT)
     orig_urlopen = urllib.request.urlopen
-    if getattr(orig_urlopen, "_ia_ssl_patched", False):
-        return
-    certifi_ctx, unverified_ctx = create_ssl_contexts()
+    if not getattr(orig_urlopen, "_ia_ssl_patched", False):
+        certifi_ctx, unverified_ctx = create_ssl_contexts()
 
-    def _safe_urlopen(
-        url: Any,
-        data: Any = None,
-        timeout: Any = ...,
-        *,
-        cafile: Any = None,
-        capath: Any = None,
-        cadefault: bool = False,
-        context: Any = None,
-    ) -> Any:
-        kwargs: dict[str, Any] = {}
-        # Prevent infinite hangs when callers like feedparser.parse(url) omit timeout
-        if timeout is ... or timeout is None:
-            kwargs["timeout"] = DEFAULT_NETWORK_TIMEOUT
-        else:
-            kwargs["timeout"] = timeout
-        if context is not None:
-            kwargs["context"] = context
-        elif cafile is None and capath is None:
-            kwargs["context"] = certifi_ctx
-        try:
-            return orig_urlopen(url, data=data, **kwargs)
-        except Exception as exc:
-            err_s = str(exc)
-            if "SSL" in err_s or "CERTIFICATE" in err_s or "certificate" in err_s:
-                kwargs["context"] = unverified_ctx
+        def _safe_urlopen(
+            url: Any,
+            data: Any = None,
+            timeout: Any = ...,
+            *,
+            cafile: Any = None,
+            capath: Any = None,
+            cadefault: bool = False,
+            context: Any = None,
+        ) -> Any:
+            kwargs: dict[str, Any] = {}
+            # Prevent infinite hangs when callers like feedparser.parse(url) omit timeout
+            if timeout is ... or timeout is None:
+                kwargs["timeout"] = DEFAULT_NETWORK_TIMEOUT
+            else:
+                kwargs["timeout"] = timeout
+            if context is not None:
+                kwargs["context"] = context
+            elif cafile is None and capath is None:
+                kwargs["context"] = certifi_ctx
+            try:
                 return orig_urlopen(url, data=data, **kwargs)
-            raise
+            except Exception as exc:
+                err_s = str(exc)
+                if "SSL" in err_s or "CERTIFICATE" in err_s or "certificate" in err_s:
+                    kwargs["context"] = unverified_ctx
+                    return orig_urlopen(url, data=data, **kwargs)
+                raise
 
-    setattr(_safe_urlopen, "_ia_ssl_patched", True)
-    urllib.request.urlopen = _safe_urlopen  # type: ignore[assignment]
+        setattr(_safe_urlopen, "_ia_ssl_patched", True)
+        urllib.request.urlopen = _safe_urlopen  # type: ignore[assignment]
+
+    try:
+        import requests
+
+        orig_sess_req = requests.Session.request
+        if not getattr(orig_sess_req, "_ia_timeout_patched", False):
+            def _safe_session_request(self: Any, method: Any, url: Any, *args: Any, **kwargs: Any) -> Any:
+                # urllib3 resets socket timeout to None when callers like akshare omit timeout
+                if len(args) < 7 and kwargs.get("timeout") is None:
+                    kwargs["timeout"] = DEFAULT_NETWORK_TIMEOUT
+                return orig_sess_req(self, method, url, *args, **kwargs)
+
+            setattr(_safe_session_request, "_ia_timeout_patched", True)
+            requests.Session.request = _safe_session_request  # type: ignore[method-assign]
+    except Exception:
+        pass
 
 
 def patch_fred_zero_key_fallback() -> None:
@@ -234,16 +341,19 @@ def patch_fred_zero_key_fallback() -> None:
 
 
 def redirect_stdio() -> None:
-    """Force UTF-8 stdio and redirect null streams in windowed PyInstaller builds to ``app.log``."""
+    """Force line-buffered UTF-8 stdio and redirect null streams in windowed PyInstaller builds to ``app.log``."""
     os.environ["PYTHONUTF8"] = "1"
     os.environ["PYTHONIOENCODING"] = "utf-8"
     for stream_name in ("stdout", "stderr"):
         stream = getattr(sys, stream_name, None)
         if stream is not None and hasattr(stream, "reconfigure"):
             try:
-                stream.reconfigure(encoding="utf-8", errors="replace")
+                stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True, write_through=True)
             except Exception:
-                pass
+                try:
+                    stream.reconfigure(encoding="utf-8", errors="replace")
+                except Exception:
+                    pass
     if sys.stdout is not None and sys.stderr is not None:
         return
     try:
@@ -289,6 +399,100 @@ def setup_import_paths() -> Path:
     parts = [p for p in candidates if p] + ([existing] if existing else [])
     os.environ["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(parts))
     return base
+
+
+class _DiskScriptsFinder(importlib.abc.MetaPathFinder):
+    """Load on-disk ``scripts/`` modules/packages ahead of PyInstaller's PYZ frozen copies.
+
+    PyInstaller freezes modules transitively imported from ``scripts/`` with
+    ``__file__ = <_MEIPASS>/<mod>.pyc``, causing ``dirname(dirname(__file__))``
+    in upstream scripts (e.g. ``fact_engine.py``) to escape ``_internal`` to the
+    install root and fail to find ``config/metric_registry.json``.
+    """
+
+    def __init__(self, scripts_dir: Path) -> None:
+        self.scripts_dir = scripts_dir.resolve()
+
+    def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
+        del path, target
+        if not fullname or not self.scripts_dir.is_dir():
+            return None
+        parts = fullname.split(".")
+        rel = Path(*parts)
+        pkg_init = self.scripts_dir / rel / "__init__.py"
+        if pkg_init.is_file():
+            return importlib.util.spec_from_file_location(
+                fullname,
+                str(pkg_init),
+                submodule_search_locations=[str(pkg_init.parent)],
+            )
+        mod_py = self.scripts_dir / rel.with_suffix(".py")
+        if mod_py.is_file():
+            return importlib.util.spec_from_file_location(fullname, str(mod_py))
+        return None
+
+
+def patch_frozen_scripts_loader(base: Path | None = None, *, force: bool = False) -> bool:
+    """Install ``_DiskScriptsFinder`` before ``PyiFrozenImporter`` in frozen builds so ``scripts/`` keep true disk paths."""
+    if not force and not getattr(sys, "frozen", False):
+        return False
+    roots: list[Path] = [base or project_root_dir()]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        roots.append(Path(meipass))
+    installed = False
+    for r in roots:
+        sdir = (r / "scripts").resolve()
+        if not sdir.is_dir():
+            continue
+        if any(isinstance(f, _DiskScriptsFinder) and f.scripts_dir == sdir for f in sys.meta_path):
+            continue
+        sys.meta_path.insert(0, _DiskScriptsFinder(sdir))
+        installed = True
+    return installed
+
+
+def _has_tushare_credentials() -> bool:
+    """Return True when a Tushare Pro token is configured in env or standard user credential files."""
+    if os.environ.get("TUSHARE_TOKEN", "").strip():
+        return True
+    try:
+        home = Path.home()
+        if (home / "tk.csv").is_file() or (home / ".tushare.yaml").is_file():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def patch_tushare_no_token_sleep_bypass() -> None:
+    """Skip pointless 61s Tushare ``_index_daily`` rate-limit sleeps in ``china_market_collector.py`` when no token exists."""
+    orig_sleep = time.sleep
+    if getattr(orig_sleep, "_ia_tushare_sleep_patched", False):
+        return
+    announced = False
+
+    def _smart_sleep(secs: float) -> None:
+        nonlocal announced
+        if secs >= 10.0 and not _has_tushare_credentials():
+            try:
+                caller = sys._getframe(1)
+                fn = caller.f_code.co_name
+                fname = caller.f_code.co_filename or ""
+                if fn == "_index_daily" and "china_market_collector" in fname:
+                    if not announced:
+                        announced = True
+                        print(
+                            "  ℹ️ 未配置 TUSHARE_TOKEN，自动跳过 61s Tushare 限流空等，直转免费东财/腾讯备源",
+                            flush=True,
+                        )
+                    return
+            except Exception:
+                pass
+        orig_sleep(secs)
+
+    setattr(_smart_sleep, "_ia_tushare_sleep_patched", True)
+    time.sleep = _smart_sleep
 
 
 def patch_frozen_subprocess() -> None:
@@ -377,12 +581,15 @@ def hydrate_saved_env_defaults() -> None:
 def install_runtime_patches() -> Path:
     """Install all desktop runtime compatibility guards and return the resolved base directory."""
     patch_pyarrow_compat()
+    patch_fcntl_compat()
     patch_proxy_bypass_compat()
     patch_ssl_compat()
     patch_fred_zero_key_fallback()
+    patch_tushare_no_token_sleep_bypass()
     redirect_stdio()
     enable_windows_hidpi()
     base = setup_import_paths()
+    patch_frozen_scripts_loader(base)
     patch_frozen_subprocess()
     hydrate_saved_env_defaults()
     return base

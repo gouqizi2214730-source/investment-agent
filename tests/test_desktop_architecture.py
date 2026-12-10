@@ -220,6 +220,43 @@ class WeeklyPipelineOrchestratorTests(unittest.TestCase):
         self.assertIn("macro_collector.py", by_script["macro_scorecard.py"].deps)
         self.assertIn("data_assembler.py", by_script["data_validator.py"].deps)
         self.assertEqual(by_script["data_retention.py"].deps, ())
+        self.assertGreaterEqual(by_script["china_market_collector.py"].timeout_sec, 900.0)
+
+    def test_runner_reports_partial_failures_and_uses_900s_for_china_collector(self):
+        from ia_desktop.core.process import ProcessResult
+        from ia_desktop.sources import runner
+
+        seen_timeouts: list[tuple[str, float]] = []
+        progress_msgs: list[tuple[int, str]] = []
+        streamed_lines: list[str] = []
+
+        def _fake_run(cmd, **kwargs):
+            joined = " ".join(str(x) for x in cmd)
+            seen_timeouts.append((joined, float(kwargs.get("timeout", 0))))
+            if "china_market_collector" in joined:
+                return ProcessResult(returncode=124, output="", elapsed_sec=900.0, timed_out=True)
+            if "snapshot_builder" in joined:
+                return ProcessResult(returncode=1, output="boom", elapsed_sec=1.5)
+            return ProcessResult(returncode=0, output="ok", elapsed_sec=2.0)
+
+        with (
+            mock.patch.object(runner.cfg_mod, "load_data_source_config", return_value={}),
+            mock.patch.object(runner.transport, "route_for_host", return_value="direct"),
+            mock.patch.object(runner, "fetch_all_central_banks", return_value={"metrics": [{"id": "FED"}]}),
+            mock.patch.object(runner, "run_streaming_process", side_effect=_fake_run),
+        ):
+            out = runner.run_macro_update_with_progress(
+                group="cn_hk",
+                progress_cb=lambda p, m: progress_msgs.append((p, m)),
+                on_line=streamed_lines.append,
+            )
+
+        china_to = [t for cmd, t in seen_timeouts if "china_market_collector" in cmd]
+        self.assertEqual(china_to, [900.0])
+        self.assertIn("异常项", progress_msgs[-1][1])
+        self.assertIn("研究快照构建", progress_msgs[-1][1])
+        self.assertTrue(any("超时" in ln for ln in streamed_lines))
+        self.assertIn("异常项", out)
 
     def test_parallel_pipeline_runs_wave1_enforces_dag_skips_and_writes_ledger(self):
         from ia_desktop.sources import pipeline
@@ -301,11 +338,83 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
 
     def test_default_network_timeout_prevents_infinite_hangs(self):
         import socket
+        import requests
         from ia_desktop.core import compat
 
         compat.patch_ssl_compat()
         self.assertIsNotNone(socket.getdefaulttimeout())
         self.assertEqual(compat.DEFAULT_NETWORK_TIMEOUT, 25.0)
+        self.assertTrue(getattr(requests.Session.request, "_ia_timeout_patched", False))
+
+    def test_disk_scripts_finder_resolves_modules_and_packages_to_scripts_dir(self):
+        from ia_desktop.core.compat import _DiskScriptsFinder
+
+        finder = _DiskScriptsFinder(ROOT / "scripts")
+        spec_mod = finder.find_spec("fact_engine")
+        self.assertIsNotNone(spec_mod)
+        assert spec_mod is not None and spec_mod.origin is not None
+        self.assertEqual(Path(spec_mod.origin).resolve(), (ROOT / "scripts" / "fact_engine.py").resolve())
+
+        spec_pkg = finder.find_spec("research_contract")
+        self.assertIsNotNone(spec_pkg)
+        assert spec_pkg is not None and spec_pkg.origin is not None
+        self.assertEqual(Path(spec_pkg.origin).resolve(), (ROOT / "scripts" / "research_contract" / "__init__.py").resolve())
+
+        spec_sub = finder.find_spec("research_contract.scorecard_spec")
+        self.assertIsNotNone(spec_sub)
+        assert spec_sub is not None and spec_sub.origin is not None
+        self.assertEqual(Path(spec_sub.origin).resolve(), (ROOT / "scripts" / "research_contract" / "scorecard_spec.py").resolve())
+        self.assertIsNone(finder.find_spec("json"))
+
+    def test_windows_fcntl_shim_locks_and_unlocks_via_msvcrt(self):
+        from ia_desktop.core.compat import _build_windows_fcntl_module
+
+        calls: list[tuple[int, int, int]] = []
+
+        class _FakeMsvcrt:
+            LK_UNLCK = 0
+            LK_LOCK = 1
+            LK_NBLCK = 2
+
+            @staticmethod
+            def locking(fd: int, mode: int, nbytes: int) -> None:
+                calls.append((fd, mode, nbytes))
+
+        fake_fcntl = _build_windows_fcntl_module(_FakeMsvcrt)
+        with tempfile.NamedTemporaryFile(mode="w+") as tf:
+            fake_fcntl.flock(tf.fileno(), fake_fcntl.LOCK_EX)
+            fake_fcntl.flock(tf.fileno(), fake_fcntl.LOCK_EX | fake_fcntl.LOCK_NB)
+            fake_fcntl.flock(tf.fileno(), fake_fcntl.LOCK_UN)
+            fd_num = tf.fileno()
+        self.assertEqual(
+            calls,
+            [
+                (fd_num, _FakeMsvcrt.LK_LOCK, 1),
+                (fd_num, _FakeMsvcrt.LK_NBLCK, 1),
+                (fd_num, _FakeMsvcrt.LK_UNLCK, 1),
+            ],
+        )
+
+    def test_tushare_no_token_sleep_bypass_only_skips_index_daily_without_token(self):
+        import time as _time
+        from ia_desktop.core import compat
+
+        compat.patch_tushare_no_token_sleep_bypass()
+        ns: dict[str, object] = {"time": _time}
+        src = "def _index_daily():\n    time.sleep(61.0)\n"
+        exec(compile(src, "/tmp/scripts/china_market_collector.py", "exec"), ns)
+        fn = ns["_index_daily"]
+        assert callable(fn)
+
+        with mock.patch.object(compat, "_has_tushare_credentials", return_value=False):
+            t0 = _time.monotonic()
+            fn()
+            self.assertLess(_time.monotonic() - t0, 2.0)
+
+        # Normal tiny sleep outside _index_daily still works normally
+        t1 = _time.monotonic()
+        _time.sleep(0.02)
+        self.assertGreaterEqual(_time.monotonic() - t1, 0.01)
 
     def test_format_cli_output_formats_ia_cli_envelope_and_preserves_plain_text(self):
         from ia_desktop.ui.bridge import format_cli_output

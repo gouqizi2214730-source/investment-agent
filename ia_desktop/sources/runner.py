@@ -79,6 +79,17 @@ def run_macro_update_with_progress(
     root = engine_root_dir()
     selected = _SCRIPT_GROUPS.get(group, _SCRIPT_GROUPS["all"])
     total_s = len(selected)
+    ok_s = 0
+    failed_steps: list[str] = []
+
+    def _stream_status(line: str) -> None:
+        logs.append(line)
+        if on_line is not None:
+            try:
+                on_line(line)
+            except Exception:
+                pass
+
     for idx, (label, rel_script) in enumerate(selected, start=1):
         if _is_cancelled():
             _emit(100, "增量更新已取消。")
@@ -86,25 +97,29 @@ def run_macro_update_with_progress(
         pct = 35 + int(idx * 50 / max(1, total_s))
         _emit(pct, f"正在执行 {label} ({rel_script})...")
         cmd = build_script_command(rel_script, root=root)
+        is_china = "china_market_collector" in rel_script
         res = run_streaming_process(
             cmd,
             cwd=root,
-            timeout=180.0,
-            domestic_only="china_market_collector" in rel_script,
+            timeout=900.0 if is_china else 180.0,
+            domestic_only=is_china,
             on_line=on_line,
             cancel_event=cancel_event,
         )
         if res.cancelled:
-            logs.append(f"  ↳ {label}: 已取消")
+            _stream_status(f"  ↳ {label}: 已取消")
             _emit(100, "增量更新已取消。")
             return "\n".join(logs)
         if res.timed_out:
             status_tag = f"超时 ({res.elapsed_sec:.0f}s)"
+            failed_steps.append(f"{label}(超时)")
         elif res.returncode == 0:
             status_tag = f"成功 ({res.elapsed_sec:.1f}s)"
+            ok_s += 1
         else:
             status_tag = f"返回码 {res.returncode} ({res.elapsed_sec:.1f}s)"
-        logs.append(f"  ↳ {label}: {status_tag}")
+            failed_steps.append(f"{label}(退出码 {res.returncode})")
+        _stream_status(f"  ↳ {label}: {status_tag}")
 
     _emit(90, "正在构建/修订今日研究快照 (snapshot_builder.py)...")
     snap_cmd = build_script_command(
@@ -121,8 +136,25 @@ def run_macro_update_with_progress(
         on_line=on_line,
         cancel_event=cancel_event,
     )
-    logs.append(f"  ↳ 研究快照构建: {'成功' if snap_res.returncode == 0 else f'返回码 {snap_res.returncode}'} ({snap_res.elapsed_sec:.1f}s)")
-    _emit(100, f"全量更新完成（五大央行 {m_cnt} 项指标 + 日度通道与研究快照已同步）。")
+    if snap_res.cancelled:
+        _stream_status("  ↳ 研究快照构建: 已取消")
+        _emit(100, "增量更新已取消。")
+        return "\n".join(logs)
+    snap_ok = snap_res.returncode == 0 and not snap_res.timed_out
+    if snap_res.timed_out:
+        snap_tag = f"超时 ({snap_res.elapsed_sec:.0f}s)"
+        failed_steps.append("研究快照构建(超时)")
+    elif snap_ok:
+        snap_tag = f"成功 ({snap_res.elapsed_sec:.1f}s)"
+    else:
+        snap_tag = f"返回码 {snap_res.returncode} ({snap_res.elapsed_sec:.1f}s)"
+        failed_steps.append(f"研究快照构建(退出码 {snap_res.returncode})")
+    _stream_status(f"  ↳ 研究快照构建: {snap_tag}")
+
+    if not failed_steps:
+        _emit(100, f"全量更新完成（五大央行 {m_cnt} 项指标 + {ok_s}/{total_s} 个采集通道与研究快照全部成功）。")
+    else:
+        _emit(100, f"全量更新结束（五大央行 {m_cnt} 项指标，{ok_s}/{total_s} 个采集通道成功；异常项: {', '.join(failed_steps)}）。")
     return "\n".join(logs)
 
 

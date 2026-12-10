@@ -108,6 +108,13 @@ def _run_self_test() -> int:
         app = PySide6.QtWidgets.QApplication.instance() or PySide6.QtWidgets.QApplication([])
         assert app is not None
         assert not PySide6.QtGui.QIcon(str(ico_path)).isNull(), f"QIcon is null for {ico_path}"
+        import fcntl, tempfile
+        import fact_engine, news_provenance, research_contract.scorecard_spec  # noqa: F401
+        assert Path(fact_engine.REGISTRY_PATH).is_file(), f"Missing registry: {fact_engine.REGISTRY_PATH}"
+        assert len(fact_engine.load_registry().get("by_id", {})) > 50, "metric_registry failed to load"
+        with tempfile.NamedTemporaryFile(mode="w+", delete=True) as tf:
+            fcntl.flock(tf.fileno(), fcntl.LOCK_EX)
+            fcntl.flock(tf.fileno(), fcntl.LOCK_UN)
         sources = data_sources.list_data_sources()
         ak_test = data_sources.test_data_source("akshare")
         assert ak_test.get("ok"), f"akshare self-test failed: {ak_test}"
