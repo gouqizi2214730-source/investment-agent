@@ -1,0 +1,1036 @@
+"""Pure-Python LLM context-window overflow guard and tiered in-memory prompt compactor.
+
+Zero third-party dependencies (no ``requests``, ``openai``, or ``PySide6``) so it can be
+shared across:
+- ``ia_desktop.core.compat.apply_openai_compat`` (upstream ``scripts/*.py`` using ``openai`` SDK)
+- ``ia_desktop.llm.client`` (desktop ``chat_completion`` and ``stream_chat_completion``)
+- Headless offline unit tests.
+
+Design invariants:
+- Never modifies files on disk (``data_pack_*.md``, ``anchor_prompt_*.md`` remain untouched).
+- Never alters or rounds numeric values; compaction works on whole sections or whole lines.
+- Never modifies requests that already fit inside the model's context window (only triggers
+  reactively on an actual HTTP 400/413/422 context-overflow or unsupported-parameter error).
+- Never caches ``context_limit`` across separate top-level calls so raising Context Length in
+  LM Studio / Ollama takes effect immediately without restarting the GUI.
+"""
+from __future__ import annotations
+
+import copy
+import os
+import re
+import sys
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+MIN_REPORT_CONTEXT_TOKENS: int = 2048
+MIN_GENERIC_CONTEXT_TOKENS: int = 512
+MIN_OUTPUT_TOKENS: int = 256
+_DEFAULT_CHARS_PER_TOKEN: float = 1.6
+_MIN_CHARS_PER_TOKEN: float = 0.35
+_MAX_CHARS_PER_TOKEN: float = 6.0
+
+_CONTEXT_HTTP_STATUSES: frozenset[int] = frozenset({400, 413, 422})
+_PARAM_HTTP_STATUSES: frozenset[int] = frozenset({400, 422})
+
+_OVERFLOW_KEYWORDS: tuple[str, ...] = (
+    "exceed_context_size",
+    "context_length_exceeded",
+    "context_window_exceeded",
+    "prompt is too long",
+    "maximum context length",
+    "exceeds the available context",
+    "exceeds context limit",
+    "exceeds context size",
+    "exceeds the context window",
+    "context length of only",
+    "too many tokens",
+    "input is too long",
+    "reduce the length of the messages",
+)
+
+_RE_LLAMACPP = re.compile(
+    r"request\s*\(\s*(\d+)\s*tokens?\s*\)\s*exceeds\s+(?:the\s+)?available\s+context\s+(?:size|length|window|limit)\s*\(\s*(\d+)\s*tokens?\s*\)",
+    re.IGNORECASE,
+)
+_RE_OPENAI_BOTH = re.compile(
+    r"maximum\s+context\s+(?:length|size)\s+is\s+(\d+)\s*tokens?.*?requested\s+(\d+)\s*tokens?"
+    r"(?:\s*\(\s*(\d+)\s+in\s+the\s+messages?,\s*(\d+)\s+in\s+the\s+completion\s*\))?",
+    re.IGNORECASE | re.DOTALL,
+)
+_RE_VLLM_MSGS = re.compile(
+    r"maximum\s+context\s+(?:length|size)\s+is\s+(\d+)\s*tokens?.*?"
+    r"(?:messages?\s+resulted\s+in|your\s+request\s+has)\s+(\d+)\s*(?:input\s+)?tokens?",
+    re.IGNORECASE | re.DOTALL,
+)
+_RE_MAX_TOKENS_TOO_LARGE = re.compile(r"max_tokens\s+is\s+too\s+large\s*:\s*(\d+)", re.IGNORECASE)
+_RE_SUM_EXCEEDS = re.compile(
+    r"input\s+length\s+and\s+max_tokens\s+exceed\s+context\s+(?:limit|size|length|window)\s*:\s*(\d+)\s*\+\s*(\d+)\s*>\s*(\d+)",
+    re.IGNORECASE,
+)
+_RE_ANTHROPIC = re.compile(r"prompt\s+is\s+too\s+long\s*:\s*(\d+)\s*tokens?\s*>\s*(\d+)", re.IGNORECASE)
+_RE_LMSTUDIO_KEEP = re.compile(
+    r"(?:keep\s+the\s+first|number\s+of\s+tokens)\s*[:(]?\s*(\d+)\s*tokens?.*?context\s+(?:length|size|window)\s+of\s+(?:only\s+)?(\d+)\s*tokens?",
+    re.IGNORECASE | re.DOTALL,
+)
+_RE_GENERIC_PAIR = re.compile(
+    r"(\d+)\s*tokens?\s*(?:exceeds?|greater\s+than|>)\s*(?:the\s+)?(?:max(?:imum)?|available|model(?:'s)?)?\s*context\s*(?:length|size|window|limit)?\s*\(?\s*(\d+)",
+    re.IGNORECASE,
+)
+_RE_MAX_OUTPUT_CAP = re.compile(
+    r"max_tokens.*?(?:(?:must\s+be\s+)?(?:at\s+most|<=)\s*(\d+)|>\s*(\d+)\s*,?\s*which\s+is\s+the\s+maximum\s+allowed\s+(?:number\s+of\s+)?output\s+tokens)",
+    re.IGNORECASE,
+)
+
+# Known outer section headings in scripts/report_generator.py & scripts/data_assembler.py.
+# Stopping only at known outer boundaries prevents injected correlation/scorecard/news sub-headings
+# (e.g. "## 口径披露", "## 增长维度", "## 本周新闻摘要") from leaving orphan blocks behind.
+_REPORT_OUTER_BOUNDARIES: tuple[str, ...] = (
+    "## 分析框架",
+    "## 上期报告摘要",
+    "## 用户技术面观察",
+    "## 本周重要新闻",
+    "## 本周市场数据",
+    "## 输出要求",
+)
+_DATA_PACK_BOUNDARIES: tuple[str, ...] = _REPORT_OUTER_BOUNDARIES + (
+    "## 数据锚点清单",
+    "# 投资数据包",
+    "## 数据源状态",
+    "## ⚠️ 数据质量降级披露",
+    "## 全球市场",
+    "## 汇率与商品",
+    "## 利率与信用",
+    "## 宏观指标",
+    "## 中国市场",
+    "## 经济体观察",
+    "## 联邦基金期货",
+    "## 对账与跨指标核验",
+    "## 跨资产相关性",
+    "## 宏观体制评分卡",
+    "## ⚠️ 本期宏观体制评分卡缺失",
+    "## 新闻摘要",
+)
+_NEWS_APPENDIX_BOUNDARIES: tuple[str, ...] = _REPORT_OUTER_BOUNDARIES + ("#### 来源索引",)
+
+_COMPACT_OUTPUT_REQUIREMENTS: str = (
+    "## 输出要求\n"
+    "请严格按以下七节结构输出，仅使用保留的精确数字（保留两位小数，不得编造或推算），"
+    "不输出资产配置建议、评级或价格预测，缺失项如实写明：\n"
+    "### 一、本周全球宏观概览（四经济体：美国/中国/欧元区/日本，每节末写「数据缺口: ...」）\n"
+    "### 二、全球资产概览（表格：资产名称、收盘价/水平、周涨跌幅、关键信号）\n"
+    "### 三、本周重要变化（按重要性排序，区分已证实变化与方向性小幅变化）\n"
+    "### 四、跨经济体/跨资产比较（至少1个真实比较，标注观测日口径，相关≠因果）\n"
+    "### 五、研究性解释（主解释+竞争性解释，显式标注【事实】/【推断】/【假设】）\n"
+    "### 六、后续观察（跟踪变量/事件与关键阈值）\n"
+    "### 七、数据与来源说明（研究时点、各通道状态、缺口清单）\n"
+)
+
+_TRUNC_NOTE_GENERIC: str = "\n\n... [因模型上下文窗口受限，中间部分内容已省略] ...\n\n"
+
+
+@dataclass(frozen=True)
+class ContextOverflowInfo:
+    """Parsed token counts from a provider context-window overflow error."""
+
+    requested_tokens: int | None
+    context_limit: int | None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    raw_message: str = ""
+
+    @property
+    def effective_prompt_tokens(self) -> int | None:
+        if self.prompt_tokens is not None and self.prompt_tokens > 0:
+            return self.prompt_tokens
+        if (
+            self.requested_tokens is not None
+            and self.completion_tokens is not None
+            and self.requested_tokens > self.completion_tokens
+        ):
+            return self.requested_tokens - self.completion_tokens
+        if self.requested_tokens is not None and self.requested_tokens > 0:
+            return self.requested_tokens
+        return None
+
+
+@dataclass
+class CompactionResult:
+    """Result of compacting chat ``messages`` to fit a target character budget."""
+
+    messages: list[dict[str, Any]]
+    changed: bool
+    tier: int
+    dropped_labels: list[str] = field(default_factory=list)
+    before_chars: int = 0
+    after_chars: int = 0
+
+
+class UnrecoverableContextError(RuntimeError):
+    """Raised when the model context window cannot fit even the minimum compacted prompt."""
+
+    def __init__(self, message: str, *, info: ContextOverflowInfo | None = None) -> None:
+        super().__init__(message)
+        self.info = info
+
+
+def safe_log(msg: str) -> None:
+    """Print diagnostic text safely across Windows GBK / redirected stdio."""
+    try:
+        print(msg, flush=True)
+    except Exception:
+        try:
+            print(msg.encode("ascii", "replace").decode("ascii"), flush=True)
+        except Exception:
+            pass
+
+
+def should_fast_fail_exit() -> bool:
+    """Return True when running upstream ``report_generator.py`` as ``__main__`` CLI."""
+    if os.environ.get("IA_CONTEXT_GUARD_NO_EXIT") == "1":
+        return False
+    argv0 = sys.argv[0] if sys.argv else ""
+    return os.path.basename(str(argv0).replace("\\", "/")) == "report_generator.py"
+
+
+def extract_error_text_and_status(exc: BaseException) -> tuple[int | None, str]:
+    """Extract ``(http_status_code, combined_error_text)`` from OpenAI / requests / generic errors."""
+    status = getattr(exc, "status_code", None)
+    resp = getattr(exc, "response", None)
+    if status is None and resp is not None:
+        status = getattr(resp, "status_code", None)
+    try:
+        status_int = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        status_int = None
+
+    parts: list[str] = []
+    s = str(exc or "").strip()
+    if s:
+        parts.append(s[:2000])
+    body = getattr(exc, "body", None)
+    if body is not None:
+        try:
+            bs = str(body).strip()
+            if bs and bs not in s:
+                parts.append(bs[:2000])
+        except Exception:
+            pass
+    if resp is not None:
+        try:
+            rt = getattr(resp, "text", None)
+            if isinstance(rt, str) and rt.strip() and rt.strip()[:200] not in s:
+                parts.append(rt.strip()[:2000])
+        except Exception:
+            pass
+    return status_int, " | ".join(parts)
+
+
+def parse_context_overflow(error_text: str, status_code: int | None = None) -> ContextOverflowInfo | None:
+    """Parse provider error text into :class:`ContextOverflowInfo`, or ``None`` if unrelated."""
+    if status_code is not None and status_code not in _CONTEXT_HTTP_STATUSES:
+        return None
+    text = str(error_text or "")
+    if not text.strip():
+        return None
+
+    m = _RE_LLAMACPP.search(text)
+    if m:
+        req, ctx = int(m.group(1)), int(m.group(2))
+        return ContextOverflowInfo(requested_tokens=req, context_limit=ctx, prompt_tokens=req, raw_message=text[:400])
+
+    m = _RE_SUM_EXCEEDS.search(text)
+    if m:
+        pt, ct, ctx = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        return ContextOverflowInfo(
+            requested_tokens=pt + ct,
+            context_limit=ctx,
+            prompt_tokens=pt,
+            completion_tokens=ct,
+            raw_message=text[:400],
+        )
+
+    m = _RE_OPENAI_BOTH.search(text)
+    if m:
+        ctx, req = int(m.group(1)), int(m.group(2))
+        pt = int(m.group(3)) if m.group(3) else None
+        ct = int(m.group(4)) if m.group(4) else None
+        return ContextOverflowInfo(
+            requested_tokens=req,
+            context_limit=ctx,
+            prompt_tokens=pt,
+            completion_tokens=ct,
+            raw_message=text[:400],
+        )
+
+    m = _RE_VLLM_MSGS.search(text)
+    if m:
+        ctx, pt = int(m.group(1)), int(m.group(2))
+        mt = _RE_MAX_TOKENS_TOO_LARGE.search(text)
+        ct = int(mt.group(1)) if mt else None
+        req = pt + ct if ct is not None else pt
+        return ContextOverflowInfo(
+            requested_tokens=req,
+            context_limit=ctx,
+            prompt_tokens=pt,
+            completion_tokens=ct,
+            raw_message=text[:400],
+        )
+
+    m = _RE_ANTHROPIC.search(text)
+    if m:
+        pt, ctx = int(m.group(1)), int(m.group(2))
+        return ContextOverflowInfo(requested_tokens=pt, context_limit=ctx, prompt_tokens=pt, raw_message=text[:400])
+
+    m = _RE_LMSTUDIO_KEEP.search(text)
+    if m:
+        pt, ctx = int(m.group(1)), int(m.group(2))
+        return ContextOverflowInfo(requested_tokens=pt, context_limit=ctx, prompt_tokens=pt, raw_message=text[:400])
+
+    low = text.lower()
+    if any(kw in low for kw in _OVERFLOW_KEYWORDS):
+        mg = _RE_GENERIC_PAIR.search(text)
+        if mg:
+            req, ctx = int(mg.group(1)), int(mg.group(2))
+            if req > ctx > 0:
+                return ContextOverflowInfo(requested_tokens=req, context_limit=ctx, raw_message=text[:400])
+        return ContextOverflowInfo(requested_tokens=None, context_limit=None, raw_message=text[:400])
+    return None
+
+
+def parse_max_output_limit(error_text: str, status_code: int | None = None) -> int | None:
+    """Parse a pure output-token cap error (e.g. ``max_tokens: 32000 > 8192``)."""
+    if status_code is not None and status_code not in _PARAM_HTTP_STATUSES:
+        return None
+    m = _RE_MAX_OUTPUT_CAP.search(str(error_text or ""))
+    if not m:
+        return None
+    raw = m.group(1) or m.group(2)
+    try:
+        val = int(raw)
+        return val if val >= MIN_OUTPUT_TOKENS else None
+    except (TypeError, ValueError):
+        return None
+
+
+def detect_unsupported_params(error_text: str, status_code: int | None = None) -> set[str]:
+    """Identify rejected optional OpenAI parameters on HTTP 400/422 (non-overflow errors only)."""
+    if status_code is not None and status_code not in _PARAM_HTTP_STATUSES:
+        return set()
+    low = str(error_text or "").lower()
+    if not low or parse_context_overflow(low, status_code) is not None:
+        return set()
+    markers = ("unsupported", "unrecognized", "unknown", "unexpected", "not allowed", "not supported", "invalid", "extra inputs are not permitted", "extra_forbidden")
+    if not any(mk in low for mk in markers):
+        return set()
+    found: set[str] = set()
+    for param in ("reasoning_effort", "stream_options", "max_tokens", "temperature"):
+        if param in low:
+            found.add(param)
+    return found
+
+
+def count_messages_chars(messages: list[dict[str, Any]]) -> int:
+    """Count total string characters across chat messages."""
+    total = 0
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        content = m.get("content")
+        if isinstance(content, str):
+            total += len(content)
+    return total
+
+
+def is_weekly_report_prompt(messages: list[dict[str, Any]]) -> bool:
+    """Detect the upstream ``report_generator.py`` prompt structure."""
+    for m in messages:
+        if not isinstance(m, dict) or m.get("role") != "user":
+            continue
+        c = m.get("content")
+        if isinstance(c, str) and ("## 本周市场数据" in c or "## 数据锚点清单" in c or "## 本周重要新闻" in c):
+            return True
+    return False
+
+
+def compute_output_reserve(context_limit: int, requested_max_tokens: int | None = None) -> int:
+    """Compute minimum output tokens to keep available when shrinking an overflowing prompt."""
+    if context_limit <= 2048:
+        reserve = max(MIN_OUTPUT_TOKENS, context_limit // 4)
+    elif context_limit <= 6144:
+        reserve = min(1536, max(512, int(context_limit * 0.25)))
+    elif context_limit <= 10240:
+        reserve = min(2400, max(1600, int(context_limit * 0.28)))
+    elif context_limit <= 20480:
+        reserve = min(4096, max(2560, int(context_limit * 0.25)))
+    else:
+        reserve = min(8192, max(4096, int(context_limit * 0.22)))
+    if requested_max_tokens is not None and requested_max_tokens > 0:
+        reserve = min(reserve, requested_max_tokens)
+    return max(MIN_OUTPUT_TOKENS, reserve)
+
+
+def compute_prompt_budget(
+    before_chars: int,
+    info: ContextOverflowInfo,
+    requested_max_tokens: int | None = None,
+    *,
+    tighten_factor: float = 1.0,
+) -> tuple[int, int | None, int | None]:
+    """Return ``(target_prompt_chars, clamped_max_tokens, target_prompt_tokens)``.
+
+    When the server reports that the prompt itself already fits and only ``max_tokens`` overflowed,
+    returns ``target_prompt_chars == before_chars`` so zero prompt text is removed.
+    """
+    ctx = info.context_limit
+    if ctx is None or ctx <= 0:
+        # Unknown numeric limit: shrink proportionally and cap max_tokens conservatively.
+        target_chars = max(512, int(before_chars * 0.55 * tighten_factor))
+        clamped_max = min(requested_max_tokens, 4096) if requested_max_tokens else None
+        return target_chars, clamped_max, None
+
+    safety = max(128, min(1024, int(ctx * 0.06)))
+    reserve = compute_output_reserve(ctx, requested_max_tokens)
+    avail_prompt_tok = ctx - reserve - safety
+    pt = info.effective_prompt_tokens
+
+    # If the prompt alone fits with full output reserve and max_tokens caused the overflow, only clamp max_tokens.
+    if pt is not None and info.completion_tokens is not None and pt <= avail_prompt_tok:
+        headroom = max(MIN_OUTPUT_TOKENS, ctx - pt - safety)
+        if requested_max_tokens is None or headroom < requested_max_tokens:
+            return before_chars, headroom, pt
+
+    if avail_prompt_tok <= 0:
+        return 0, MIN_OUTPUT_TOKENS, 0
+
+    if pt is not None and pt > 0 and before_chars > 0:
+        cpt = max(_MIN_CHARS_PER_TOKEN, min(_MAX_CHARS_PER_TOKEN, before_chars / pt))
+    else:
+        cpt = _DEFAULT_CHARS_PER_TOKEN
+
+    target_tok = max(128, int(avail_prompt_tok * tighten_factor))
+    target_chars = max(0, int(target_tok * cpt))
+    # Cap max_tokens to the actual remaining headroom after reserving target_tok + safety.
+    headroom = max(MIN_OUTPUT_TOKENS, ctx - target_tok - safety)
+    clamped_max = min(requested_max_tokens, headroom) if requested_max_tokens else headroom
+    return target_chars, max(MIN_OUTPUT_TOKENS, clamped_max), target_tok
+
+
+def _find_section_span(
+    text: str,
+    heading_prefix: str,
+    boundaries: tuple[str, ...],
+) -> tuple[int, int] | None:
+    """Locate ``(start_idx, end_idx)`` of a section starting with ``heading_prefix`` up to next known boundary."""
+    lines = text.splitlines(keepends=True)
+    offsets: list[int] = []
+    pos = 0
+    for ln in lines:
+        offsets.append(pos)
+        pos += len(ln)
+
+    start_line: int | None = None
+    for i, ln in enumerate(lines):
+        stripped = ln.lstrip()
+        if stripped.startswith(heading_prefix):
+            start_line = i
+            break
+    if start_line is None:
+        return None
+
+    end_line = len(lines)
+    for j in range(start_line + 1, len(lines)):
+        stripped = lines[j].lstrip()
+        if any(stripped.startswith(b) for b in boundaries):
+            end_line = j
+            break
+
+    start_idx = offsets[start_line]
+    end_idx = offsets[end_line] if end_line < len(offsets) else len(text)
+    return start_idx, end_idx
+
+
+def _replace_section(
+    text: str,
+    heading_prefix: str,
+    replacement: str,
+    boundaries: tuple[str, ...],
+) -> tuple[str, bool]:
+    span = _find_section_span(text, heading_prefix, boundaries)
+    if span is None:
+        return text, False
+    s, e = span
+    old = text[s:e]
+    rep = replacement
+    if rep and not rep.endswith("\n") and old.endswith("\n"):
+        rep += "\n"
+    if len(rep) >= len(old) and rep.strip() == old.strip():
+        return text, False
+    return text[:s] + rep + text[e:], True
+
+
+def _strip_news_appendix_urls(text: str) -> tuple[str, bool]:
+    """Strip long ``http(s)://`` URLs inside ``#### 来源索引`` while keeping ``[art_xxx]`` and metadata."""
+    span = _find_section_span(text, "#### 来源索引", _NEWS_APPENDIX_BOUNDARIES)
+    if span is None:
+        return text, False
+    s, e = span
+    block = text[s:e]
+    new_block = re.sub(r"https?://\S+", "[链接略]", block)
+    if len(new_block) >= len(block):
+        return text, False
+    return text[:s] + new_block + text[e:], True
+
+
+def _compact_scorecard_section(text: str) -> tuple[str, bool]:
+    """Keep scorecard totals and regime judgment; drop sensitivity/detail tables."""
+    span = _find_section_span(text, "## 宏观体制评分卡", _DATA_PACK_BOUNDARIES)
+    if span is None:
+        return text, False
+    s, e = span
+    block = text[s:e]
+    lines = block.splitlines()
+    if not lines:
+        return text, False
+    kept: list[str] = [lines[0]]
+    in_regime = False
+    for ln in lines[1:]:
+        st = ln.strip()
+        if st.startswith("## 体制判断"):
+            in_regime = True
+            kept.append(ln)
+            continue
+        if st.startswith("## "):
+            in_regime = False
+            continue
+        if in_regime and st:
+            kept.append(ln)
+        elif st.startswith("**增长总分") or st.startswith("**通胀总分"):
+            kept.append(ln)
+    new_block = "\n".join(kept) + "\n"
+    if len(new_block) >= len(block) - 40:
+        return text, False
+    return text[:s] + new_block + text[e:], True
+
+
+def _shrink_news_section(text: str, overshoot: int) -> tuple[str, bool, bool]:
+    """Trim oldest lines inside ``## 本周重要新闻`` to reclaim ``overshoot`` chars.
+
+    Returns ``(new_text, changed, dropped_entirely)``.
+    """
+    span = _find_section_span(text, "## 本周重要新闻", _REPORT_OUTER_BOUNDARIES)
+    if span is None:
+        return text, False, False
+    s, e = span
+    block = text[s:e]
+    lines = block.splitlines(keepends=True)
+    if len(lines) <= 2:
+        return text, False, False
+    header = lines[0]
+    body_lines = lines[1:]
+    body_len = sum(len(x) for x in body_lines)
+    keep_budget = max(0, body_len - overshoot - 120)
+    if keep_budget < 260:
+        rep = header + "（因模型上下文窗口受限，本周新闻详情已省略）\n\n"
+        if len(rep) < len(block):
+            return text[:s] + rep + text[e:], True, True
+        return text, False, False
+
+    # Retain newest items from the tail (load_news_summary orders old -> new).
+    kept_rev: list[str] = []
+    acc = 0
+    for ln in reversed(body_lines):
+        if acc + len(ln) > keep_budget:
+            break
+        kept_rev.append(ln)
+        acc += len(ln)
+    kept_rev.reverse()
+    note = "（因模型上下文窗口受限，仅保留最新部分新闻条目）\n"
+    rep = header + note + "".join(kept_rev)
+    if not rep.endswith("\n\n"):
+        rep = rep.rstrip("\n") + "\n\n"
+    if len(rep) >= len(block) - 40:
+        return text, False, False
+    return text[:s] + rep + text[e:], True, False
+
+
+def _compact_data_pack_whitespace(text: str) -> tuple[str, bool]:
+    """Tighten markdown table padding, separators, and explanatory blockquotes inside ``## 本周市场数据``."""
+    span = _find_section_span(text, "## 本周市场数据", _REPORT_OUTER_BOUNDARIES)
+    if span is None:
+        return text, False
+    s, e = span
+    block = text[s:e]
+    out_lines: list[str] = []
+    for ln in block.splitlines():
+        st = ln.strip()
+        if not st:
+            continue
+        if st.startswith("> ") and "数据源" not in st and "Gate A" not in st:
+            continue
+        if st.startswith("|") and st.endswith("|"):
+            cells = [c.strip() for c in st.split("|")[1:-1]]
+            if all(c and set(c) <= {"-", ":"} for c in cells):
+                out_lines.append("|" + "|".join("-" for _ in cells) + "|")
+            else:
+                out_lines.append("|" + "|".join(cells) + "|")
+            continue
+        out_lines.append(ln.rstrip())
+    new_block = "\n".join(out_lines) + "\n\n"
+    if len(new_block) >= len(block) - 40:
+        return text, False
+    return text[:s] + new_block + text[e:], True
+
+
+def _head_tail_lines(text: str, max_chars: int, marker: str = _TRUNC_NOTE_GENERIC, head_ratio: float = 0.65) -> str:
+    """Truncate ``text`` to ``<= max_chars`` snapping to newline boundaries (never splits numbers mid-line)."""
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= len(marker) + 40:
+        return text[: max(0, max_chars)]
+    budget = max_chars - len(marker)
+    head_budget = int(budget * head_ratio)
+    tail_budget = budget - head_budget
+    lines = text.splitlines(keepends=True)
+
+    head_parts: list[str] = []
+    h_acc = 0
+    for ln in lines:
+        if h_acc + len(ln) > head_budget:
+            break
+        head_parts.append(ln)
+        h_acc += len(ln)
+
+    tail_parts: list[str] = []
+    t_acc = 0
+    for ln in reversed(lines[len(head_parts):]):
+        if t_acc + len(ln) > tail_budget:
+            break
+        tail_parts.append(ln)
+        t_acc += len(ln)
+    tail_parts.reverse()
+
+    if not head_parts and not tail_parts:
+        return text[:head_budget] + marker + (text[-tail_budget:] if tail_budget > 0 else "")
+    return "".join(head_parts).rstrip("\n") + marker + "".join(tail_parts).lstrip("\n")
+
+
+def _trim_section_lines(text: str, heading_prefix: str, boundaries: tuple[str, ...], overshoot: int) -> tuple[str, bool]:
+    """Keep the leading whole lines of a section, trimming tail lines to reclaim ``overshoot`` chars."""
+    span = _find_section_span(text, heading_prefix, boundaries)
+    if span is None:
+        return text, False
+    s, e = span
+    block = text[s:e]
+    lines = block.splitlines(keepends=True)
+    if len(lines) <= 4:
+        return text, False
+    marker = "\n- ... [因模型上下文窗口受限，其余次要条目已省略]\n"
+    keep_budget = max(len(lines[0]) + 160, len(block) - overshoot - len(marker) - 40)
+    if keep_budget >= len(block) - len(marker):
+        return text, False
+    kept: list[str] = [lines[0]]
+    acc = len(lines[0])
+    for ln in lines[1:]:
+        if acc + len(ln) > keep_budget:
+            break
+        kept.append(ln)
+        acc += len(ln)
+    new_block = "".join(kept).rstrip("\n") + marker
+    if len(new_block) >= len(block) - 20:
+        return text, False
+    return text[:s] + new_block + text[e:], True
+
+
+def _collapse_blank_lines(text: str) -> str:
+    return re.sub(r"\n{3,}", "\n\n", text)
+
+
+def _compact_weekly_report_user_prompt(
+    user_text: str,
+    target_user_chars: int,
+) -> tuple[str, int, list[str]]:
+    """Apply progressive Tier 1 -> 2 -> 3 compaction to a weekly report user prompt."""
+    text = re.sub(r"\n*> \[上下文自适应提示\][^\n]*\n*", "\n", user_text).rstrip("\n") + "\n"
+    tier = 0
+    dropped: list[str] = []
+    # Reserve space for the 1-line disclosure footer appended when any compaction happens.
+    disclosure_reserve = 140
+    eff_target = max(200, target_user_chars - disclosure_reserve)
+
+    def _done() -> bool:
+        return len(text) <= eff_target
+
+    def _record(t_level: int, label: str) -> None:
+        nonlocal tier
+        tier = max(tier, t_level)
+        if label not in dropped:
+            dropped.append(label)
+
+    # ── Tier 1: Near-lossless (deduplicate news & drop huge source redirect URLs) ──
+    if not _done() and "## 本周重要新闻" in text:
+        text, ch = _replace_section(text, "## 新闻摘要(", "", _DATA_PACK_BOUNDARIES)
+        if not ch:
+            text, ch = _replace_section(text, "## 新闻摘要", "", _DATA_PACK_BOUNDARIES)
+        if ch:
+            _record(1, "重复新闻摘要(data_pack)")
+
+    if not _done():
+        text, ch = _strip_news_appendix_urls(text)
+        if ch:
+            _record(1, "新闻来源索引长URL")
+
+    if not _done():
+        text, ch = _replace_section(text, "#### 来源索引", "", _NEWS_APPENDIX_BOUNDARIES)
+        if ch:
+            if "新闻来源索引长URL" in dropped:
+                dropped.remove("新闻来源索引长URL")
+            _record(1, "新闻来源索引附录")
+
+    # ── Tier 2: Auxiliary research context ──
+    if not _done():
+        span = _find_section_span(text, "## 用户技术面观察", _REPORT_OUTER_BOUNDARIES)
+        if span is not None:
+            blk = text[span[0] : span[1]]
+            if any(mk in blk for mk in ("[你填写]", "[你的判断]", "用户未提供技术面笔记")):
+                text, ch = _replace_section(text, "## 用户技术面观察", "## 用户技术面观察\n无\n\n", _REPORT_OUTER_BOUNDARIES)
+                if ch:
+                    _record(2, "空白技术面模板")
+
+    for heading, label in (
+        ("## 跨资产相关性", "跨资产相关性"),
+        ("## 对账与跨指标核验", "对账与跨指标核验"),
+        ("## 上期报告摘要", "上期报告摘要"),
+    ):
+        if _done():
+            break
+        text, ch = _replace_section(text, heading, "", _DATA_PACK_BOUNDARIES)
+        if ch:
+            _record(2, label)
+
+    if not _done():
+        text, ch = _compact_scorecard_section(text)
+        if ch:
+            _record(2, "评分卡明细(保留总分与体制判断)")
+
+    if not _done():
+        text, ch, all_dropped = _shrink_news_section(text, len(text) - eff_target)
+        if ch:
+            _record(2, "本周重要新闻" if all_dropped else "本周重要新闻(精简)")
+
+    if not _done():
+        span = _find_section_span(text, "## 分析框架", _REPORT_OUTER_BOUNDARIES)
+        if span is not None and (span[1] - span[0]) > 400:
+            text, ch = _replace_section(text, "## 分析框架", "## 分析框架\n见系统提示词\n\n", _REPORT_OUTER_BOUNDARIES)
+            if ch:
+                _record(2, "分析框架")
+
+    if not _done():
+        text, ch = _replace_section(text, "## 用户技术面观察", "", _REPORT_OUTER_BOUNDARIES)
+        if ch:
+            _record(2, "用户技术面观察")
+
+    # ── Tier 3: Tight budget (e.g. 8K context) — preserve anchors, source status & 4-economy summary ──
+    if not _done():
+        text, ch = _replace_section(text, "## 宏观体制评分卡", "", _DATA_PACK_BOUNDARIES)
+        if ch:
+            if "评分卡明细(保留总分与体制判断)" in dropped:
+                dropped.remove("评分卡明细(保留总分与体制判断)")
+            _record(3, "宏观体制评分卡")
+
+    if not _done():
+        text, ch = _replace_section(text, "## 本周重要新闻", "## 本周重要新闻\n（已省略以适配上下文）\n\n", _REPORT_OUTER_BOUNDARIES)
+        if ch:
+            if "本周重要新闻(精简)" in dropped:
+                dropped.remove("本周重要新闻(精简)")
+            _record(3, "本周重要新闻")
+
+    if not _done():
+        text, ch = _replace_section(text, "## 联邦基金期货", "", _DATA_PACK_BOUNDARIES)
+        if ch:
+            _record(3, "联邦基金期货明细")
+
+    if not _done():
+        text, ch = _compact_data_pack_whitespace(text)
+        if ch:
+            _record(3, "数据包排版空白与注释行")
+
+    if not _done():
+        text, ch = _replace_section(text, "## 输出要求", _COMPACT_OUTPUT_REQUIREMENTS, _REPORT_OUTER_BOUNDARIES)
+        if ch:
+            _record(3, "输出要求模板精简")
+
+    has_anchors = "## 数据锚点清单" in text
+    if has_anchors:
+        # Anchors already carry the exact Gate B numbers; drop overlapping tables only if still over budget.
+        for heading, label in (
+            ("## 宏观指标", "宏观指标详表(锚点已保留)"),
+            ("## 汇率与商品", "汇率与商品详表(锚点已保留)"),
+            ("## 利率与信用", "利率与信用详表(锚点已保留)"),
+            ("## 中国市场", "中国市场详表(锚点已保留)"),
+            ("## 全球市场", "全球市场详表(锚点已保留)"),
+        ):
+            if _done():
+                break
+            text, ch = _replace_section(text, heading, "", _DATA_PACK_BOUNDARIES)
+            if ch:
+                _record(3, label)
+
+    if not _done() and has_anchors:
+        text, ch = _trim_section_lines(text, "## 数据锚点清单", _DATA_PACK_BOUNDARIES, len(text) - eff_target)
+        if ch:
+            _record(3, "次要数据锚点")
+
+    text = _collapse_blank_lines(text)
+
+    if not _done():
+        text = _head_tail_lines(text, eff_target, head_ratio=0.72)
+        _record(3, "剩余长文本行级裁剪")
+
+    if dropped:
+        summary = "、".join(dropped[:6]) + (f"等{len(dropped)}项" if len(dropped) > 6 else "")
+        footer = f"\n\n> [上下文自适应提示] 模型窗口受限，已在内存中省略: {summary}。请仅基于保留数据作答，勿凭记忆补全被省略内容。\n"
+        text = text.rstrip("\n") + footer
+    return text, tier, dropped
+
+
+def compact_messages_to_budget(
+    messages: list[dict[str, Any]],
+    target_chars: int,
+) -> CompactionResult:
+    """Return a deep-copied ``messages`` list compacted to fit ``<= target_chars``."""
+    before_chars = count_messages_chars(messages)
+    cloned = copy.deepcopy(messages)
+    if before_chars <= target_chars or not cloned:
+        return CompactionResult(messages=cloned, changed=False, tier=0, before_chars=before_chars, after_chars=before_chars)
+
+    # Weekly report prompt: section-aware tiered compaction on the largest user message.
+    if is_weekly_report_prompt(cloned):
+        user_indices = [i for i, m in enumerate(cloned) if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str)]
+        if user_indices:
+            target_idx = max(user_indices, key=lambda i: len(cloned[i]["content"]))
+            other_chars = before_chars - len(cloned[target_idx]["content"])
+            user_budget = target_chars - other_chars
+            tier = 0
+            dropped: list[str] = []
+            if user_budget < 600:
+                # System prompt alone dominates the tiny window; trim system prompt lines first.
+                sys_cap = max(250, int(target_chars * 0.25))
+                for m in cloned:
+                    if isinstance(m, dict) and m.get("role") == "system" and isinstance(m.get("content"), str) and len(m["content"]) > sys_cap:
+                        m["content"] = _head_tail_lines(m["content"], sys_cap, head_ratio=0.8)
+                        tier = 3
+                        dropped.append("系统提示词精简")
+                other_chars = count_messages_chars(cloned) - len(cloned[target_idx]["content"])
+                user_budget = max(250, target_chars - other_chars)
+
+            new_user, u_tier, u_dropped = _compact_weekly_report_user_prompt(cloned[target_idx]["content"], user_budget)
+            cloned[target_idx]["content"] = new_user
+            tier = max(tier, u_tier)
+            for lbl in u_dropped:
+                if lbl not in dropped:
+                    dropped.append(lbl)
+            after_chars = count_messages_chars(cloned)
+            return CompactionResult(
+                messages=cloned,
+                changed=after_chars < before_chars,
+                tier=tier,
+                dropped_labels=dropped,
+                before_chars=before_chars,
+                after_chars=after_chars,
+            )
+
+    # Generic prompt (e.g. AI streaming interpretation, daily report, chat):
+    tier = 0
+    dropped = []
+    # Tier 1: collapse excess whitespace
+    for m in cloned:
+        if isinstance(m, dict) and isinstance(m.get("content"), str):
+            collapsed = _collapse_blank_lines(m["content"])
+            if len(collapsed) < len(m["content"]):
+                m["content"] = collapsed
+                tier = max(tier, 1)
+    if count_messages_chars(cloned) <= target_chars:
+        if tier == 1:
+            dropped.append("多余空行")
+        after_chars = count_messages_chars(cloned)
+        return CompactionResult(cloned, after_chars < before_chars, tier, dropped, before_chars, after_chars)
+
+    # Tier 2: drop oldest non-system history turns while keeping the latest user message
+    while count_messages_chars(cloned) > target_chars:
+        removable = [
+            i for i, m in enumerate(cloned[:-1])
+            if isinstance(m, dict) and m.get("role") in ("user", "assistant")
+        ]
+        if not removable:
+            break
+        cloned.pop(removable[0])
+        tier = max(tier, 2)
+        if "较早对话历史" not in dropped:
+            dropped.append("较早对话历史")
+
+    # Tier 3: line-boundary head+tail on the longest remaining user message
+    if count_messages_chars(cloned) > target_chars:
+        user_indices = [i for i, m in enumerate(cloned) if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str)]
+        if user_indices:
+            idx = max(user_indices, key=lambda i: len(cloned[i]["content"]))
+            cur_total = count_messages_chars(cloned)
+            other = cur_total - len(cloned[idx]["content"])
+            if target_chars - other < 200:
+                sys_cap = max(160, int(target_chars * 0.3))
+                for m in cloned:
+                    if isinstance(m, dict) and m.get("role") == "system" and isinstance(m.get("content"), str) and len(m["content"]) > sys_cap:
+                        m["content"] = _head_tail_lines(m["content"], sys_cap, head_ratio=0.8)
+                        if "系统提示词精简" not in dropped:
+                            dropped.append("系统提示词精简")
+                other = count_messages_chars(cloned) - len(cloned[idx]["content"])
+            u_budget = max(120, target_chars - other)
+            cloned[idx]["content"] = _head_tail_lines(cloned[idx]["content"], u_budget)
+            tier = 3
+            dropped.append("输入正文中间段落")
+
+    after_chars = count_messages_chars(cloned)
+    return CompactionResult(cloned, after_chars < before_chars, tier, dropped, before_chars, after_chars)
+
+
+def format_unrecoverable_message(
+    info: ContextOverflowInfo,
+    *,
+    last_chars: int,
+    dropped_labels: list[str],
+    report_mode: bool,
+) -> str:
+    """Build a concise, actionable Chinese error message for unrecoverable context overflow."""
+    ctx_s = f"{info.context_limit} tokens" if info.context_limit else "未知上限"
+    req_s = f"{info.effective_prompt_tokens or info.requested_tokens} tokens" if (info.effective_prompt_tokens or info.requested_tokens) else f"约 {last_chars} 字符"
+    rec = "16384–65536" if report_mode else "8192–32768"
+    trimmed = f"（已尝试省略: {'、'.join(dropped_labels[:6])}，仍剩 {last_chars} 字符）" if dropped_labels else ""
+    return (
+        f"模型上下文窗口不足（当前可用 {ctx_s}，请求需要 {req_s}）{trimmed}。"
+        f"请在本地推理引擎（LM Studio / Ollama / llama-server）中将 Context Length 至少调至 {rec}，"
+        f"或在设置页切换更大上下文的云端模型后重试。"
+    )
+
+
+def strip_unsupported_from_kwargs(kwargs: dict[str, Any], bad_params: set[str]) -> list[str]:
+    """Remove rejected optional parameters from an OpenAI SDK ``kwargs`` dict (mutates ``kwargs``)."""
+    removed: list[str] = []
+    extra = kwargs.get("extra_body")
+    if isinstance(extra, dict) and "reasoning_effort" in bad_params and "reasoning_effort" in extra:
+        new_extra = {k: v for k, v in extra.items() if k != "reasoning_effort"}
+        if new_extra:
+            kwargs["extra_body"] = new_extra
+        else:
+            kwargs.pop("extra_body", None)
+        removed.append("extra_body.reasoning_effort")
+    for p in ("reasoning_effort", "stream_options", "max_tokens", "temperature"):
+        if p in bad_params and p in kwargs:
+            kwargs.pop(p, None)
+            removed.append(p)
+    return removed
+
+
+def run_openai_create_with_guard(
+    call_fn: Callable[..., Any],
+    call_args: tuple[Any, ...],
+    call_kwargs: dict[str, Any],
+    *,
+    max_retries: int = 3,
+    log_fn: Callable[[str], None] = safe_log,
+    allow_fast_fail_exit: bool = True,
+) -> Any:
+    """Execute ``Completions.create`` with adaptive parameter clamping and tiered prompt compaction."""
+    kwargs = dict(call_kwargs)
+    if "messages" in kwargs and isinstance(kwargs["messages"], list):
+        kwargs["messages"] = copy.deepcopy(kwargs["messages"])
+    if isinstance(kwargs.get("extra_body"), dict):
+        kwargs["extra_body"] = dict(kwargs["extra_body"])
+
+    dropped_all: list[str] = []
+    compact_attempt = 0
+    last_exc: Exception | None = None
+
+    for _attempt in range(max_retries + 6):
+        try:
+            return call_fn(*call_args, **kwargs)
+        except Exception as exc:
+            last_exc = exc
+            status, err_text = extract_error_text_and_status(exc)
+            overflow = parse_context_overflow(err_text, status)
+            if overflow is None:
+                out_cap = parse_max_output_limit(err_text, status)
+                cur_max = kwargs.get("max_tokens")
+                if out_cap is not None and isinstance(cur_max, int) and cur_max > out_cap:
+                    kwargs["max_tokens"] = out_cap
+                    log_fn(f"  [llm-context-guard] 检测到输出上限 {out_cap}，已自动收紧 max_tokens ({cur_max} → {out_cap}) 并重试")
+                    continue
+                bad_params = detect_unsupported_params(err_text, status)
+                removed = strip_unsupported_from_kwargs(kwargs, bad_params) if bad_params else []
+                if removed:
+                    log_fn(f"  [llm-context-guard] 后端不支持参数 {', '.join(removed)}，已自动剔除并重试")
+                    continue
+                raise
+
+            messages = kwargs.get("messages")
+            if not isinstance(messages, list):
+                raise
+            report_mode = is_weekly_report_prompt(messages)
+            min_ctx = MIN_REPORT_CONTEXT_TOKENS if report_mode else MIN_GENERIC_CONTEXT_TOKENS
+            before_chars = count_messages_chars(messages)
+            cur_max = kwargs.get("max_tokens") if isinstance(kwargs.get("max_tokens"), int) else None
+
+            if (overflow.context_limit is not None and overflow.context_limit < min_ctx) or compact_attempt >= max_retries:
+                diag = format_unrecoverable_message(
+                    overflow, last_chars=before_chars, dropped_labels=dropped_all, report_mode=report_mode
+                )
+                log_fn(f"❌ [llm-context-guard] {diag}")
+                if allow_fast_fail_exit and should_fast_fail_exit():
+                    raise SystemExit(1) from exc
+                raise UnrecoverableContextError(diag, info=overflow) from exc
+
+            tighten = 0.90 ** compact_attempt
+            target_chars, clamped_max, target_tok = compute_prompt_budget(
+                before_chars, overflow, cur_max, tighten_factor=tighten
+            )
+            max_changed = False
+            if clamped_max is not None and (cur_max is None or clamped_max < cur_max):
+                kwargs["max_tokens"] = clamped_max
+                max_changed = True
+
+            comp = compact_messages_to_budget(messages, target_chars) if target_chars < before_chars else CompactionResult(
+                messages=messages, changed=False, tier=0, before_chars=before_chars, after_chars=before_chars
+            )
+            if not comp.changed and not max_changed:
+                diag = format_unrecoverable_message(
+                    overflow, last_chars=before_chars, dropped_labels=dropped_all, report_mode=report_mode
+                )
+                log_fn(f"❌ [llm-context-guard] {diag}")
+                if allow_fast_fail_exit and should_fast_fail_exit():
+                    raise SystemExit(1) from exc
+                raise UnrecoverableContextError(diag, info=overflow) from exc
+
+            if comp.changed:
+                kwargs["messages"] = comp.messages
+                for lbl in comp.dropped_labels:
+                    if lbl not in dropped_all:
+                        dropped_all.append(lbl)
+
+            compact_attempt += 1
+            ctx_lbl = f"{overflow.context_limit}" if overflow.context_limit else "未知"
+            req_lbl = f"{overflow.effective_prompt_tokens or overflow.requested_tokens}" if (overflow.effective_prompt_tokens or overflow.requested_tokens) else "?"
+            if comp.changed:
+                est_s = f"≈{target_tok} tokens" if target_tok else f"{comp.after_chars} 字符"
+                log_fn(
+                    f"  ⚠️ [llm-context-guard] 触发第 {comp.tier} 档上下文自适应"
+                    f" (窗口 {ctx_lbl}, 原请求 {req_lbl} → {est_s}, {before_chars}→{comp.after_chars} 字符"
+                    f"{f', max_tokens→{clamped_max}' if max_changed else ''})"
+                    f" | 已省略: {'、'.join(comp.dropped_labels) or '空白排版'}"
+                )
+            else:
+                log_fn(
+                    f"  ℹ️ [llm-context-guard] 上下文窗口 {ctx_lbl} 可容纳全部输入 ({req_lbl} tokens)，"
+                    f"已无损收紧 max_tokens ({cur_max} → {clamped_max}) 并重试"
+                )
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("llm-context-guard retry loop exited unexpectedly")

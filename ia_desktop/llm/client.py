@@ -7,6 +7,21 @@ from typing import Any, Iterator
 
 import requests
 
+from ia_desktop.llm.context_guard import (
+    CompactionResult,
+    ContextOverflowInfo,
+    MIN_GENERIC_CONTEXT_TOKENS,
+    MIN_REPORT_CONTEXT_TOKENS,
+    UnrecoverableContextError,
+    compact_messages_to_budget,
+    compute_prompt_budget,
+    count_messages_chars,
+    extract_error_text_and_status,
+    format_unrecoverable_message,
+    is_weekly_report_prompt,
+    parse_context_overflow,
+    parse_max_output_limit,
+)
 from ia_desktop.llm.presets import ensure_resolved
 from ia_desktop.net.http_client import http_request, http_stream, raise_for_status_with_detail
 from ia_desktop.net.proxy import requests_session_candidates
@@ -14,6 +29,54 @@ from ia_desktop.net.proxy import requests_session_candidates
 # Hookable transport bindings (forwardable from llm_providers facade for unit tests)
 _http_request = http_request
 _http_stream = http_stream
+
+_MAX_CONTEXT_RETRIES: int = 3
+
+
+def _adapt_on_overflow(
+    messages: list[dict[str, Any]],
+    cur_max_tokens: int,
+    overflow: ContextOverflowInfo,
+    compact_attempt: int,
+    dropped_all: list[str],
+) -> tuple[list[dict[str, Any]], int, str | None, str]:
+    """Compute compacted ``messages`` and clamped ``max_tokens`` or raise ``UnrecoverableContextError``."""
+    report_mode = is_weekly_report_prompt(messages)
+    min_ctx = MIN_REPORT_CONTEXT_TOKENS if report_mode else MIN_GENERIC_CONTEXT_TOKENS
+    before_chars = count_messages_chars(messages)
+    if (overflow.context_limit is not None and overflow.context_limit < min_ctx) or compact_attempt >= _MAX_CONTEXT_RETRIES:
+        raise UnrecoverableContextError(
+            format_unrecoverable_message(overflow, last_chars=before_chars, dropped_labels=dropped_all, report_mode=report_mode),
+            info=overflow,
+        )
+    tighten = 0.90 ** compact_attempt
+    target_chars, clamped_max, _target_tok = compute_prompt_budget(
+        before_chars, overflow, cur_max_tokens, tighten_factor=tighten
+    )
+    new_max = cur_max_tokens
+    max_changed = False
+    if clamped_max is not None and clamped_max < cur_max_tokens:
+        new_max = clamped_max
+        max_changed = True
+    comp = compact_messages_to_budget(messages, target_chars) if target_chars < before_chars else CompactionResult(
+        messages=messages, changed=False, tier=0, before_chars=before_chars, after_chars=before_chars
+    )
+    if not comp.changed and not max_changed:
+        raise UnrecoverableContextError(
+            format_unrecoverable_message(overflow, last_chars=before_chars, dropped_labels=dropped_all, report_mode=report_mode),
+            info=overflow,
+        )
+    note: str | None = None
+    ctx_lbl = f"{overflow.context_limit}" if overflow.context_limit else "受限"
+    if comp.changed:
+        for lbl in comp.dropped_labels:
+            if lbl not in dropped_all:
+                dropped_all.append(lbl)
+        note = (
+            f"> ⚠️ [上下文自适应] 检测到模型上下文上限 {ctx_lbl} tokens，"
+            f"已自动精简输入 ({before_chars}→{comp.after_chars} 字符) 后继续生成。\n\n"
+        )
+    return comp.messages, new_max, note, f"ctx={ctx_lbl}"
 
 
 def _session_candidates(url: str) -> list[tuple[bool, dict[str, str] | None]]:
@@ -23,6 +86,33 @@ def _session_candidates(url: str) -> list[tuple[bool, dict[str, str] | None]]:
 
 def _sanitize_api_key(raw: Any) -> str:
     return re.sub(r"[\x00-\x1f\x7f]+", "", str(raw or "")).strip() or "local"
+
+
+def _build_anthropic_payload(
+    model: str,
+    messages: list[dict[str, str]],
+    temperature: float,
+    max_tokens: int,
+    *,
+    stream: bool = False,
+) -> dict[str, Any]:
+    system_parts = [m["content"] for m in messages if m.get("role") == "system"]
+    user_messages = [
+        {"role": m.get("role", "user"), "content": m.get("content", "")}
+        for m in messages
+        if m.get("role") != "system"
+    ]
+    payload: dict[str, Any] = {
+        "model": model,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "messages": user_messages,
+    }
+    if system_parts:
+        payload["system"] = "\n".join(system_parts)
+    if stream:
+        payload["stream"] = True
+    return payload
 
 
 def chat_completion(
@@ -41,61 +131,76 @@ def chat_completion(
     api_key = _sanitize_api_key(cfg["api_key"])
     model = cfg["model"]
     api_style = cfg.get("api_style", "openai")
+    cur_messages: list[dict[str, Any]] = [dict(m) for m in messages]
+    cur_max = max_tokens
+    dropped_all: list[str] = []
+    compact_attempt = 0
 
     if api_style == "anthropic":
         url = base_url if base_url.endswith("/messages") else f"{base_url}/v1/messages"
-        system_parts = [m["content"] for m in messages if m.get("role") == "system"]
-        user_messages = [
-            {"role": m.get("role", "user"), "content": m.get("content", "")}
-            for m in messages
-            if m.get("role") != "system"
-        ]
-        payload: dict[str, Any] = {
-            "model": model,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "messages": user_messages,
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
         }
-        if system_parts:
-            payload["system"] = "\n".join(system_parts)
-        resp = _http_request(
-            "POST",
-            url,
-            headers={
-                "x-api-key": api_key,
-                "anthropic-version": "2023-06-01",
-                "content-type": "application/json",
-            },
-            json_body=payload,
-            timeout=timeout,
-        )
-        raise_for_status_with_detail(resp)
-        data = resp.json()
-        text = "".join(
-            block.get("text", "")
-            for block in data.get("content", [])
-            if isinstance(block, dict) and block.get("type") == "text"
-        )
-        return {"content": text, "model": data.get("model", model), "raw": data}
+        while True:
+            payload = _build_anthropic_payload(model, cur_messages, temperature, cur_max)
+            resp = _http_request("POST", url, headers=headers, json_body=payload, timeout=timeout)
+            if resp.status_code in (400, 413, 422):
+                body_txt = getattr(resp, "text", "") or ""
+                overflow = parse_context_overflow(body_txt, resp.status_code)
+                if overflow is not None:
+                    cur_messages, cur_max, _note, _ = _adapt_on_overflow(
+                        cur_messages, cur_max, overflow, compact_attempt, dropped_all
+                    )
+                    compact_attempt += 1
+                    continue
+                out_cap = parse_max_output_limit(body_txt, resp.status_code)
+                if out_cap is not None and out_cap < cur_max:
+                    cur_max = out_cap
+                    continue
+            raise_for_status_with_detail(resp)
+            data = resp.json()
+            text = "".join(
+                block.get("text", "")
+                for block in data.get("content", [])
+                if isinstance(block, dict) and block.get("type") == "text"
+            )
+            return {"content": text, "model": data.get("model", model), "raw": data}
 
     url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
-    payload = {
-        "model": model,
-        "messages": messages,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-    }
-    resp = _http_request("POST", url, headers=headers, json_body=payload, timeout=timeout)
-    if resp.status_code == 400:
-        # 兼容部分本地网关或推理模型 (o1/o3/gpt-5 等) 拒绝 temperature/max_tokens 参数的场景
-        minimal_payload = {"model": model, "messages": messages}
-        resp2 = _http_request("POST", url, headers=headers, json_body=minimal_payload, timeout=timeout)
-        if resp2.status_code < 400:
-            resp = resp2
+    while True:
+        payload = {
+            "model": model,
+            "messages": cur_messages,
+            "temperature": temperature,
+            "max_tokens": cur_max,
+        }
+        resp = _http_request("POST", url, headers=headers, json_body=payload, timeout=timeout)
+        if resp.status_code in (400, 413, 422):
+            body_txt = getattr(resp, "text", "") or ""
+            overflow = parse_context_overflow(body_txt, resp.status_code)
+            if overflow is not None:
+                cur_messages, cur_max, _note, _ = _adapt_on_overflow(
+                    cur_messages, cur_max, overflow, compact_attempt, dropped_all
+                )
+                compact_attempt += 1
+                continue
+            out_cap = parse_max_output_limit(body_txt, resp.status_code)
+            if out_cap is not None and out_cap < cur_max:
+                cur_max = out_cap
+                continue
+            if resp.status_code == 400:
+                # 兼容部分本地网关或推理模型 (o1/o3/gpt-5 等) 拒绝 temperature/max_tokens 参数的场景
+                minimal_payload = {"model": model, "messages": cur_messages}
+                resp2 = _http_request("POST", url, headers=headers, json_body=minimal_payload, timeout=timeout)
+                if resp2.status_code < 400:
+                    resp = resp2
+        break
     raise_for_status_with_detail(resp)
     data = resp.json()
     choices = data.get("choices") or []
@@ -202,72 +307,105 @@ def stream_chat_completion(
     model = cfg["model"]
     api_style = cfg.get("api_style", "openai")
 
+    cur_messages: list[dict[str, Any]] = [dict(m) for m in messages]
+    cur_max = max_tokens
+    dropped_all: list[str] = []
+    compact_attempt = 0
+    pending_note: str | None = None
+    note_emitted = False
+
     chunks: list[str] = []
     reasoning: list[str] = []
 
+    def _emit_note_once() -> None:
+        nonlocal note_emitted
+        if pending_note and not note_emitted and on_chunk:
+            note_emitted = True
+            on_chunk(pending_note)
+
     def _emit(piece: str) -> None:
+        _emit_note_once()
         chunks.append(piece)
         if on_chunk:
             on_chunk(piece)
 
     stream_err: Exception | None = None
-    try:
-        if api_style == "anthropic":
-            url = base_url if base_url.endswith("/messages") else f"{base_url}/v1/messages"
-            payload: dict[str, Any] = {
-                "model": model,
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-                "messages": [{"role": "user", "content": prompt}],
-                "stream": True,
-            }
-            if system_prompt:
-                payload["system"] = system_prompt
-            with _http_stream(
-                "POST",
-                url,
-                headers={"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-                json_body=payload,
-                timeout=timeout,
-            ) as resp:
-                raise_for_status_with_detail(resp)
-                for evt in _iter_sse_json(resp):
-                    if evt.get("type") == "content_block_delta":
-                        delta_obj = evt.get("delta") or {}
-                        if delta_obj.get("text"):
-                            _emit(delta_obj["text"])
-                        elif delta_obj.get("thinking"):
-                            reasoning.append(delta_obj["thinking"])
-        else:
-            url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
-            with _http_stream(
-                "POST",
-                url,
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json_body={"model": model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens, "stream": True},
-                timeout=timeout,
-            ) as resp:
-                raise_for_status_with_detail(resp)
-                ctype = (resp.headers.get("content-type") or "").lower()
-                if "application/json" in ctype and "event-stream" not in ctype:
-                    data = resp.json()
-                    choices = data.get("choices") or []
-                    msg_obj = (choices[0].get("message") or {}) if choices and isinstance(choices[0], dict) else {}
-                    content = msg_obj.get("content") or msg_obj.get("reasoning_content") or ""
-                    if content:
-                        _emit(content)
-                        return content
-                else:
+    while True:
+        stream_err = None
+        try:
+            if api_style == "anthropic":
+                url = base_url if base_url.endswith("/messages") else f"{base_url}/v1/messages"
+                payload = _build_anthropic_payload(model, cur_messages, temperature, cur_max, stream=True)
+                with _http_stream(
+                    "POST",
+                    url,
+                    headers={"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
+                    json_body=payload,
+                    timeout=timeout,
+                ) as resp:
+                    raise_for_status_with_detail(resp)
                     for evt in _iter_sse_json(resp):
-                        choices = evt.get("choices") or []
-                        if choices and isinstance(choices[0], dict):
-                            delta_obj = choices[0].get("delta") or {}
-                            if delta_obj.get("content"):
-                                _emit(delta_obj["content"])
-                            elif delta_obj.get("reasoning_content"):
-                                reasoning.append(delta_obj["reasoning_content"])
-    except Exception as exc:
-        stream_err = exc
+                        if evt.get("type") == "content_block_delta":
+                            delta_obj = evt.get("delta") or {}
+                            if delta_obj.get("text"):
+                                _emit(delta_obj["text"])
+                            elif delta_obj.get("thinking"):
+                                reasoning.append(delta_obj["thinking"])
+            else:
+                url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+                with _http_stream(
+                    "POST",
+                    url,
+                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                    json_body={
+                        "model": model,
+                        "messages": cur_messages,
+                        "temperature": temperature,
+                        "max_tokens": cur_max,
+                        "stream": True,
+                    },
+                    timeout=timeout,
+                ) as resp:
+                    raise_for_status_with_detail(resp)
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    if "application/json" in ctype and "event-stream" not in ctype:
+                        data = resp.json()
+                        choices = data.get("choices") or []
+                        msg_obj = (choices[0].get("message") or {}) if choices and isinstance(choices[0], dict) else {}
+                        content = msg_obj.get("content") or msg_obj.get("reasoning_content") or ""
+                        if content:
+                            _emit(content)
+                            return content
+                    else:
+                        for evt in _iter_sse_json(resp):
+                            choices = evt.get("choices") or []
+                            if choices and isinstance(choices[0], dict):
+                                delta_obj = choices[0].get("delta") or {}
+                                if delta_obj.get("content"):
+                                    _emit(delta_obj["content"])
+                                elif delta_obj.get("reasoning_content"):
+                                    reasoning.append(delta_obj["reasoning_content"])
+            break
+        except UnrecoverableContextError:
+            raise
+        except Exception as exc:
+            if not chunks:
+                status, err_text = extract_error_text_and_status(exc)
+                overflow = parse_context_overflow(err_text, status)
+                if overflow is not None:
+                    cur_messages, cur_max, note, _ = _adapt_on_overflow(
+                        cur_messages, cur_max, overflow, compact_attempt, dropped_all
+                    )
+                    if note:
+                        pending_note = note
+                    compact_attempt += 1
+                    continue
+                out_cap = parse_max_output_limit(err_text, status)
+                if out_cap is not None and out_cap < cur_max:
+                    cur_max = out_cap
+                    continue
+            stream_err = exc
+            break
 
     if chunks:
         if stream_err is not None:
@@ -278,8 +416,9 @@ def stream_chat_completion(
         _emit(text)
         return text
 
-    res = chat_completion(messages, config=cfg, temperature=temperature, max_tokens=max_tokens, timeout=timeout)
+    res = chat_completion(cur_messages, config=cfg, temperature=temperature, max_tokens=cur_max, timeout=timeout)
     text = res.get("content", "")
     if text and on_chunk:
+        _emit_note_once()
         on_chunk(text)
     return text

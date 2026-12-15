@@ -777,23 +777,53 @@ class _LazyModulePatchFinder(importlib.abc.MetaPathFinder):
         return spec
 
 
+def apply_openai_compat(openai_mod: Any) -> None:
+    """Wrap ``openai`` SDK ``Completions.create`` with adaptive context-window & param guard."""
+    if openai_mod is None:
+        return
+    comp_cls = None
+    res_mod = getattr(openai_mod, "resources", None)
+    chat_mod = getattr(res_mod, "chat", None)
+    comp_mod = getattr(chat_mod, "completions", None)
+    comp_cls = getattr(comp_mod, "Completions", None)
+    if comp_cls is None:
+        try:
+            from openai.resources.chat.completions import Completions as _Completions  # type: ignore
+
+            comp_cls = _Completions
+        except Exception:
+            return
+    orig_create = getattr(comp_cls, "create", None)
+    if not callable(orig_create) or getattr(orig_create, "_ia_ctx_patched", False):
+        return
+
+    def _patched_create(self: Any, *args: Any, **kwargs: Any) -> Any:
+        from ia_desktop.llm.context_guard import run_openai_create_with_guard
+
+        return run_openai_create_with_guard(orig_create, (self, *args), kwargs)
+
+    setattr(_patched_create, "_ia_ctx_patched", True)
+    try:
+        comp_cls.create = _patched_create
+    except Exception:
+        pass
+
+
 def patch_akshare_and_tushare_compat() -> None:
-    """Install lazy post-import hooks for ``akshare`` and ``tushare`` and patch already-loaded modules immediately."""
-    if "akshare" in sys.modules:
-        try:
-            apply_akshare_compat(sys.modules["akshare"])
-        except Exception:
-            pass
-    if "tushare" in sys.modules:
-        try:
-            apply_tushare_compat(sys.modules["tushare"])
-        except Exception:
-            pass
+    """Install lazy post-import hooks for ``akshare``, ``tushare``, and ``openai`` and patch already-loaded modules."""
+    hooks = {
+        "akshare": apply_akshare_compat,
+        "tushare": apply_tushare_compat,
+        "openai": apply_openai_compat,
+    }
+    for mod_name, hook in hooks.items():
+        if mod_name in sys.modules:
+            try:
+                hook(sys.modules[mod_name])
+            except Exception:
+                pass
     if not any(isinstance(f, _LazyModulePatchFinder) for f in sys.meta_path):
-        sys.meta_path.insert(
-            0,
-            _LazyModulePatchFinder({"akshare": apply_akshare_compat, "tushare": apply_tushare_compat}),
-        )
+        sys.meta_path.insert(0, _LazyModulePatchFinder(hooks))
     try:
         from ia_desktop.core.config import register_config_saved_hook
 

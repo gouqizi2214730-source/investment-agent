@@ -229,6 +229,78 @@ class TestLLMProvidersProxy(unittest.TestCase):
             self.assertEqual(text, "Hello")
             self.assertEqual(chunks, ["Hel", "lo"])
 
+    def test_context_overflow_adaptive_retry_for_chat_and_stream(self) -> None:
+        from ia_desktop.llm.context_guard import UnrecoverableContextError
+
+        seen: list[tuple[bool, int, int | None]] = []
+
+        class _CtxLimitServer(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                total_chars = sum(len(str(m.get("content", ""))) for m in body.get("messages", []))
+                is_stream = bool(body.get("stream"))
+                seen.append((is_stream, total_chars, body.get("max_tokens")))
+                model = body.get("model", "")
+                if model == "tiny-256":
+                    err = json.dumps({
+                        "error": {"code": 400, "message": "request (2000 tokens) exceeds the available context size (256 tokens)", "type": "exceed_context_size_error"}
+                    }).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                if total_chars > 2500:
+                    err = json.dumps({
+                        "error": {"code": 400, "message": f"request ({total_chars} tokens) exceeds the available context size (4096 tokens)", "type": "exceed_context_size_error"}
+                    }).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                if is_stream:
+                    sse = b'data: {"choices":[{"delta":{"content":"ADAPTED_STREAM"}}]}\n\ndata: [DONE]\n\n'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(sse)))
+                    self.end_headers()
+                    self.wfile.write(sse)
+                else:
+                    raw = json.dumps({"model": model, "choices": [{"message": {"role": "assistant", "content": "ADAPTED_CHAT"}}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        long_prompt = "TOP\n" + ("line payload 1234567890\n" * 400) + "BOTTOM\n"
+        with _MiniServer(_CtxLimitServer) as srv:
+            cfg = {"provider": "custom", "base_url": f"http://127.0.0.1:{srv.port}/v1", "model": "m-4k"}
+            res = lp.chat_completion([{"role": "user", "content": long_prompt}], config=cfg, max_tokens=2048, timeout=5)
+            self.assertEqual(res["content"], "ADAPTED_CHAT")
+            self.assertGreater(seen[0][1], 2500)
+            self.assertLessEqual(seen[-1][1], 2500)
+
+            seen.clear()
+            chunks: list[str] = []
+            text = lp.stream_chat_completion(long_prompt, config=cfg, on_chunk=chunks.append, max_tokens=2048, timeout=5)
+            self.assertEqual(text, "ADAPTED_STREAM")
+            self.assertTrue(any("上下文自适应" in c for c in chunks))
+            self.assertTrue(all(item[0] is True for item in seen))  # stayed on streaming path, no chat fallback
+
+            seen.clear()
+            tiny_cfg = {"provider": "custom", "base_url": f"http://127.0.0.1:{srv.port}/v1", "model": "tiny-256"}
+            with self.assertRaises(UnrecoverableContextError):
+                lp.stream_chat_completion(long_prompt, config=tiny_cfg, max_tokens=1024, timeout=5)
+            self.assertEqual(len(seen), 1)  # fast-failed without retrying or calling chat_completion
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

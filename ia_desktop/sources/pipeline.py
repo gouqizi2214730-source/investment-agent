@@ -247,7 +247,7 @@ def run_report_generator(
     root: Path | None = None,
     on_line: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
-    timeout: float = 360.0,
+    timeout: float = 900.0,
 ) -> tuple[ProcessResult, str]:
     """Run upstream ``scripts/report_generator.py`` with live streaming output and return ``(result, latest_report_path)``."""
     base = root or engine_root_dir()

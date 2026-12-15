@@ -938,6 +938,216 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
                     else:
                         os.environ[k] = v
 
+    def test_llm_context_guard_parsers_tiered_compaction_and_openai_compat(self):
+        import inspect
+        import types
+        from ia_desktop.core import compat
+        from ia_desktop.llm import context_guard as cg
+        from ia_desktop.sources.pipeline import run_report_generator
+
+        # 0. Report generator subprocess timeout matches upstream _call_model (900s)
+        self.assertGreaterEqual(inspect.signature(run_report_generator).parameters["timeout"].default, 900.0)
+
+        # 1. Context-overflow error parser across llama.cpp / OpenAI / vLLM / LM Studio / Anthropic / generic
+        info_llama = cg.parse_context_overflow(
+            'Engine protocol predict request returned 400: {"error":{"code":400,'
+            '"message":"request (31061 tokens) exceeds the available context size (8192 tokens), try increasing it",'
+            '"type":"exceed_context_size_error"}}',
+            400,
+        )
+        self.assertIsNotNone(info_llama)
+        self.assertEqual((info_llama.prompt_tokens, info_llama.context_limit), (31061, 8192))
+
+        info_oai = cg.parse_context_overflow(
+            "This model's maximum context length is 49152 tokens. However, you requested 63061 tokens "
+            "(31061 in the messages, 32000 in the completion).",
+            400,
+        )
+        self.assertEqual((info_oai.prompt_tokens, info_oai.completion_tokens, info_oai.context_limit), (31061, 32000, 49152))
+
+        info_vllm = cg.parse_context_overflow(
+            "max_tokens is too large: 32000. This model's maximum context length is 49152 tokens "
+            "and your request has 31061 input tokens",
+            400,
+        )
+        self.assertEqual((info_vllm.prompt_tokens, info_vllm.completion_tokens, info_vllm.context_limit), (31061, 32000, 49152))
+
+        info_sum = cg.parse_context_overflow("input length and max_tokens exceed context limit: 5000 + 32000 > 8192", 400)
+        self.assertEqual((info_sum.prompt_tokens, info_sum.completion_tokens, info_sum.context_limit), (5000, 32000, 8192))
+
+        info_anth = cg.parse_context_overflow("prompt is too long: 31061 tokens > 8192 maximum", 400)
+        self.assertEqual((info_anth.prompt_tokens, info_anth.context_limit), (31061, 8192))
+
+        info_gen = cg.parse_context_overflow('{"error":{"code":"context_length_exceeded"}}', 400)
+        self.assertIsNotNone(info_gen)
+        self.assertIsNone(info_gen.context_limit)
+        self.assertIsNone(cg.parse_context_overflow("request (31061 tokens) exceeds the available context size (8192 tokens)", 500))
+        self.assertEqual(cg.parse_max_output_limit("max_tokens must be at most 8192", 400), 8192)
+        self.assertEqual(cg.detect_unsupported_params("Unsupported parameter: reasoning_effort", 400), {"reasoning_effort"})
+        self.assertEqual(cg.detect_unsupported_params("maximum context length is 8192 tokens; max_tokens", 400), set())
+
+        # 2. Budget computation: 48K clamps max_tokens with zero prompt loss; 8K targets ~5408 prompt tokens
+        t_chars_48, c_max_48, _ = cg.compute_prompt_budget(50000, info_oai, 32000)
+        self.assertEqual(t_chars_48, 50000)
+        self.assertEqual(c_max_48, 49152 - 31061 - 1024)
+
+        t_chars_8, c_max_8, t_tok_8 = cg.compute_prompt_budget(50000, info_llama, 32000)
+        self.assertLess(t_chars_8, 9500)
+        self.assertGreater(t_chars_8, 7000)
+        self.assertEqual(t_tok_8 + c_max_8 + int(8192 * 0.06), 8192)
+
+        # 3. Tiered compaction on realistic weekly report prompt with nested sub-headings
+        long_urls = "\n".join(
+            f"- [art_{i:04d}] Reuters(finnhub/general) | Headline {i} | "
+            f"https://finnhub.io/api/news?id={'x' * 200}{i} | 发布:2026-12-15T00:00:00Z | 完整性:VERIFIED"
+            for i in range(40)
+        )
+        news_items = "\n".join(f"- [art_{i:04d}] 市场新闻条目 {i} 详细内容" * 3 for i in range(40))
+        anchors_lines = "\n".join(
+            ["- global_market.SPX.close: 7258.07", "- china.SHCOMP.close: 3652.71"]
+            + [f"- macro.IND_{i:03d}.value: {100.0 + i:.2f}" for i in range(180)]
+        )
+        global_tbl = "\n".join(
+            ["| 资产 | 收盘 | 周涨跌 | 观测日 | 口径 |", "| --- | --- | --- | --- | --- |"]
+            + [f"| ASSET_{i:02d} | {100 + i:.2f} | +0.50% | 2026-12-15 | 收盘价 |" for i in range(34)]
+        )
+        macro_tbl = "\n".join(
+            ["| 指标 | 最新值 | 观测日 | 频率 |", "| --- | --- | --- | --- |"]
+            + [f"| MACRO_{i:02d} | {3.5 + i * 0.01:.2f} | 2026-11-01 | monthly |" for i in range(35)]
+        )
+        user_prompt = (
+            "请基于以下数据生成周报。\n\n"
+            "## 分析框架\n" + ("框架细节说明。" * 120) + "\n\n"
+            "## 上期报告摘要（供对比参考）\n" + ("上期回顾行内容。\n" * 60) + "\n"
+            "## 用户技术面观察\n用户未提供技术面笔记，请标注[待用户补充]\n\n"
+            f"## 本周重要新闻\n{news_items}\n\n#### 来源索引(确定性代码构造)\n{long_urls}\n\n"
+            "## 本周市场数据\n"
+            f"## 数据锚点清单\n### ⚠️ 易混淆指标\n- 30Y UST≠抵押贷款\n{anchors_lines}\n\n---\n\n"
+            "# 投资数据包 20261215\n> 解释说明行\n\n"
+            "## 数据源状态\n- Gate A: PASS\n\n"
+            f"## 全球市场\n{global_tbl}\n\n"
+            f"## 宏观指标(月频)\n{macro_tbl}\n\n"
+            "## 经济体观察\n| 经济体 | 增长 | 通胀 | 制度 | 数据状态 |\n|---|---|---|---|---|\n| 美国(US) | +2 | +1 | 过热 | 已确认 |\n\n"
+            "## 联邦基金期货(合约)\n| 合约 | 价格 | 隐含 |\n|---|---|---|\n| ZQ=F | 95.67 | 4.33% |\n\n"
+            "## 对账与跨指标核验\n- [warn] sample reconciliation detail\n\n"
+            "## 跨资产相关性(研究上下文,文件日期滞后0天)\n"
+            + ("| SPX | 1.00 | -0.20 |\n" * 40)
+            + "\n## 口径披露\n相关性嵌套口径\n\n## 数据缺口\n无\n\n## 解读边界\n相关性嵌套边界\n\n"
+            "## 宏观体制评分卡(本期20261215;模型观点,非客观事实)\n"
+            "## 增长维度\n" + ("| G | 1.0 | 2026-12 | +1 | >0 |\n" * 10)
+            + "\n**增长总分: +2**\n\n## 体制判断(二维映射输出)\n**过热** — 增长与通胀均偏高\n"
+            "\n## 敏感性分析\n" + ("反事实敏感性明细行\n" * 20)
+            + "\n## 新闻摘要(研究上下文,文件滞后0天)\n## 本周新闻摘要（确定性标题）\n"
+            + news_items + "\n\n"
+            "## 输出要求\n"
+            + ("请严格按照以下结构输出详细说明段落。\n" * 40)
+            + "### 一、本周全球宏观概览\n### 二、全球资产概览\n### 七、数据与来源说明\n"
+        )
+        orig_msgs = [
+            {"role": "system", "content": "你是全球宏观研究助手。" * 40},
+            {"role": "user", "content": user_prompt},
+        ]
+        orig_len = cg.count_messages_chars(orig_msgs)
+        self.assertGreater(orig_len, 25000)
+
+        # Under budget -> unchanged
+        c0 = cg.compact_messages_to_budget(orig_msgs, orig_len + 1000)
+        self.assertFalse(c0.changed)
+        self.assertEqual(c0.tier, 0)
+
+        # Tier 1 budget -> drops duplicate news + long URLs, keeps correlation
+        c1 = cg.compact_messages_to_budget(orig_msgs, orig_len - 8000)
+        self.assertTrue(c1.changed)
+        self.assertEqual(c1.tier, 1)
+        u1 = c1.messages[1]["content"]
+        self.assertNotIn("## 本周新闻摘要（确定性标题）", u1)
+        self.assertIn("## 跨资产相关性", u1)
+
+        # Tier 2 budget -> removes correlation AND its nested ## 口径披露 / ## 解读边界 without leaving orphans
+        c2 = cg.compact_messages_to_budget(orig_msgs, 15000)
+        self.assertTrue(c2.changed)
+        u2 = c2.messages[1]["content"]
+        self.assertNotIn("相关性嵌套口径", u2)
+        self.assertNotIn("相关性嵌套边界", u2)
+        self.assertIn("## 经济体观察", u2)
+        self.assertIn("7258.07", u2)
+
+        # Tier 3 budget (8K) -> fits target, preserves anchors/exact decimals/status/7 headings, no duplicate footer on re-run
+        c3 = cg.compact_messages_to_budget(orig_msgs, 8700)
+        self.assertTrue(c3.changed)
+        self.assertEqual(c3.tier, 3)
+        self.assertLessEqual(c3.after_chars, 8800)
+        u3 = c3.messages[1]["content"]
+        self.assertIn("7258.07", u3)
+        self.assertIn("3652.71", u3)
+        self.assertIn("## 数据源状态", u3)
+        self.assertIn("## 经济体观察", u3)
+        self.assertIn("### 七、数据与来源说明", u3)
+        self.assertEqual(cg.count_messages_chars(orig_msgs), orig_len)  # caller messages never mutated
+
+        c3b = cg.compact_messages_to_budget(c3.messages, 5500)
+        self.assertEqual(c3b.messages[1]["content"].count("[上下文自适应提示]"), 1)
+
+        # 4. Generic prompt (AI streaming interpretation) preserves head & tail on line boundaries
+        gen_msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "HEADER_LINE\n" + ("middle line 123.45\n" * 400) + "TAIL_LINE\n"},
+        ]
+        cg_res = cg.compact_messages_to_budget(gen_msgs, 600)
+        self.assertTrue(cg_res.changed)
+        self.assertIn("HEADER_LINE", cg_res.messages[1]["content"])
+        self.assertIn("TAIL_LINE", cg_res.messages[1]["content"])
+        self.assertLessEqual(cg_res.after_chars, 620)
+
+        # 5. apply_openai_compat hook: strips unsupported param + converges on 8K + fast-fails on 1024
+        class _FakeBadRequest(Exception):
+            status_code = 400
+
+        seen_calls: list[dict] = []
+
+        class _FakeCompletions:
+            def create(self, **kwargs):
+                seen_calls.append({"chars": cg.count_messages_chars(kwargs["messages"]), "max_tokens": kwargs.get("max_tokens"), "extra": kwargs.get("extra_body")})
+                if kwargs.get("extra_body") and "reasoning_effort" in kwargs["extra_body"]:
+                    raise _FakeBadRequest("Unsupported parameter: reasoning_effort")
+                chars = cg.count_messages_chars(kwargs["messages"])
+                # Simulate tokenizer shift: higher density after URLs are removed
+                est_tok = int(chars / 0.85)
+                if est_tok + (kwargs.get("max_tokens") or 0) > 8192 and est_tok > 5600:
+                    raise _FakeBadRequest(f"request ({est_tok} tokens) exceeds the available context size (8192 tokens)")
+                return "OK_STREAM"
+
+        fake_openai = types.ModuleType("openai")
+        fake_openai.resources = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(Completions=_FakeCompletions)))
+        compat.apply_openai_compat(fake_openai)
+        compat.apply_openai_compat(fake_openai)  # idempotent
+
+        out = _FakeCompletions().create(
+            model="local-8k",
+            messages=orig_msgs,
+            max_tokens=32000,
+            extra_body={"reasoning_effort": "low"},
+            stream=True,
+        )
+        self.assertEqual(out, "OK_STREAM")
+        self.assertIsNone(seen_calls[-1]["extra"])
+        self.assertLessEqual(seen_calls[-1]["max_tokens"], 2500)
+        self.assertGreaterEqual(len(seen_calls), 3)
+
+        # Unrecoverable tiny window (1024): RuntimeError subclass normally, SystemExit(1) for report_generator.py CLI
+        def _tiny_ctx(**kwargs):
+            raise _FakeBadRequest("request (3000 tokens) exceeds the available context size (1024 tokens)")
+
+        with self.assertRaises(cg.UnrecoverableContextError):
+            cg.run_openai_create_with_guard(_tiny_ctx, (), {"messages": orig_msgs, "max_tokens": 2000}, log_fn=lambda _: None)
+
+        with mock.patch.object(sys, "argv", ["D:\\InvestmentAgent\\_internal\\scripts\\report_generator.py"]), \
+             mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("IA_CONTEXT_GUARD_NO_EXIT", None)
+            with self.assertRaises(SystemExit) as cm_exit:
+                cg.run_openai_create_with_guard(_tiny_ctx, (), {"messages": orig_msgs, "max_tokens": 2000}, log_fn=lambda _: None)
+            self.assertEqual(cm_exit.exception.code, 1)
+
     def test_release_workflow_collects_py_mini_racer_for_legu_valuation(self):
         wf = (ROOT / ".github/workflows/release-exe.yml").read_text(encoding="utf-8")
         self.assertIn("--collect-all py_mini_racer", wf)
