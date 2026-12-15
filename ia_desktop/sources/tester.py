@@ -14,8 +14,8 @@ from ia_desktop.sources.parsers import compact_errors, parse_fred_csv
 
 ALL_TEST_SOURCE_IDS: tuple[str, ...] = (
     "hkma", "boj", "boj_estat", "fed", "fred", "ecb", "eurostat",
-    "bis", "imf", "worldbank", "akshare", "ths_public", "ths_ifind",
-    "tencent_cn", "tushare", "yfinance", "finnhub", "alphavantage",
+    "bis", "imf", "worldbank", "akshare", "fuyao", "ths_public",
+    "ths_ifind", "tencent_cn", "tushare", "yfinance", "finnhub", "alphavantage",
 )
 
 
@@ -143,6 +143,11 @@ def test_data_source(source_id: str) -> dict[str, Any]:
         ok, code, msg = transport.probe_http(url, headers={"User-Agent": transport.APP_UA})
         return {"id": source_id, "ok": ok, "status": code, "message": msg}
 
+    if source_id == "fuyao":
+        from ia_desktop.sources.fuyao import test_fuyao
+
+        return test_fuyao(cfg)
+
     if source_id == "ths_ifind":
         from ia_desktop.sources.cn_index_fallback import test_ths_ifind
 
@@ -162,12 +167,17 @@ def test_data_source(source_id: str) -> dict[str, Any]:
         from ia_desktop.sources.cn_index_fallback import parse_source_order
 
         order = parse_source_order(cfg=cfg)
+        has_fuyao = bool(cfg.get("FUYAO_API_KEY"))
         has_ifind = bool(cfg.get("THS_IFIND_REFRESH_TOKEN") or cfg.get("THS_IFIND_ACCESS_TOKEN"))
         return {
             "id": source_id,
             "ok": True,
             "status": 200,
-            "message": f"OK — 当前 A股指数容灾顺序: {' → '.join(order)} (同花顺 iFinD Token: {'已配置' if has_ifind else '未配置，自动跳过'})",
+            "message": (
+                f"OK — 当前 A股指数容灾顺序: {' → '.join(order)} "
+                f"(扶摇 API Key: {'已配置' if has_fuyao else '未配置，自动跳过'} | "
+                f"iFinD Token: {'已配置' if has_ifind else '未配置，自动跳过'})"
+            ),
         }
 
     if source_id == "tushare":
@@ -177,7 +187,7 @@ def test_data_source(source_id: str) -> dict[str, Any]:
                 "id": source_id,
                 "ok": True,
                 "status": 200,
-                "message": "OK (未配 Token，自动跳过 61s 限流空等并由同花顺/腾讯/东财多源免费通道承接 A股数据)",
+                "message": "OK (未配 Token，自动跳过 61s 限流空等并由同花顺扶摇/公开/腾讯/东财多源通道承接 A股数据)",
             }
         try:
             import requests

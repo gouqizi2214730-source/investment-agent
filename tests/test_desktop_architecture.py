@@ -735,9 +735,11 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
     def test_sources_page_token_clearing_and_ths_endpoints_exposed(self):
         from ia_desktop.sources import endpoints
 
-        self.assertGreaterEqual(len(endpoints.ENDPOINT_CATALOG), 50)
+        self.assertGreaterEqual(len(endpoints.ENDPOINT_CATALOG), 52)
         for key in (
             "CN_INDEX_SOURCE_ORDER",
+            "EP_FUYAO_BASE",
+            "FUYAO_API_KEY",
             "EP_THS_PUBLIC_LINE_BASE",
             "EP_THS_IFIND_BASE",
             "THS_IFIND_REFRESH_TOKEN",
@@ -745,7 +747,7 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
             "EP_TENCENT_CN_KLINE",
         ):
             self.assertIn(key, endpoints.ENDPOINT_BY_ID)
-        for clear_key in ("TUSHARE_TOKEN", "THS_IFIND_REFRESH_TOKEN", "THS_IFIND_ACCESS_TOKEN"):
+        for clear_key in ("TUSHARE_TOKEN", "FUYAO_API_KEY", "THS_IFIND_REFRESH_TOKEN", "THS_IFIND_ACCESS_TOKEN"):
             self.assertIn(clear_key, core_config._CLEARABLE_KEYS)
 
         src = (ROOT / "ia_desktop/ui/pages/sources_page.py").read_text(encoding="utf-8")
@@ -753,7 +755,162 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
         self.assertIn("def _clear_selected_endpoint", src)
         self.assertIn("setClearButtonEnabled(True)", src)
         self.assertIn("le.textChanged.connect", src)
+        self.assertIn("FUYAO_API_KEY", src)
         self.assertNotIn('cfg.get(k) or os.environ.get(k, "")', src)
+
+    def test_fuyao_api_parsers_5y_clamp_batch_prefetch_and_config_upgrade(self):
+        from datetime import datetime
+        from ia_desktop.sources import cn_index_fallback as cif
+        from ia_desktop.sources import fuyao
+
+        # 1. Rolling 5-year window clamp (Asia/Shanghai) + leap-year Feb 29 handling
+        ref_sh = datetime(2026, 12, 15, 18, 0, 0, tzinfo=fuyao.SHANGHAI_TZ)
+        s_ms, e_ms, s_iso, e_iso, clamped = fuyao.clamp_fuyao_index_window("20161210", "20261215", now_sh=ref_sh, safety_days=2)
+        self.assertTrue(clamped)
+        self.assertEqual(s_iso, "2021-12-17")
+        self.assertEqual(e_iso, "2026-12-15")
+        self.assertLess(s_ms, e_ms)
+
+        # Within 5-year window stays untouched
+        _, _, s_ok, _, clamped_ok = fuyao.clamp_fuyao_index_window("20250101", "20251231", now_sh=ref_sh, safety_days=2)
+        self.assertFalse(clamped_ok)
+        self.assertEqual(s_ok, "2025-01-01")
+
+        # Leap-year Feb 29 clamps safely to Mar 1 (+ safety_days) without ValueError
+        leap_sh = datetime(2028, 2, 29, 10, 0, 0, tzinfo=fuyao.SHANGHAI_TZ)
+        _, _, s_leap, _, clamped_leap = fuyao.clamp_fuyao_index_window("20200101", "20280229", now_sh=leap_sh, safety_days=2)
+        self.assertTrue(clamped_leap)
+        self.assertEqual(s_leap, "2023-03-03")
+
+        # 2. Batch response parser: date_ms MUST decode in Asia/Shanghai (1716134400000 -> 2024-05-20, NOT 2024-05-19 UTC)
+        payload = {
+            "code": 0,
+            "message": "success",
+            "request_id": "req-1",
+            "data": {
+                "interval": "1d",
+                "adjust": None,
+                "item": [
+                    {
+                        "thscode": "000001.SH",
+                        "timestamp": 1716134400000,
+                        "item": [{
+                            "date_ms": 1716134400000,
+                            "open_price": 3108.22,
+                            "high_price": 3125.74,
+                            "low_price": 3101.15,
+                            "close_price": 3120.68,
+                            "volume": 281000000,
+                            "turnover": 360000000000,
+                        }],
+                    },
+                    {"thscode": "000852.SH", "timestamp": None, "item": []},
+                ],
+            },
+        }
+        parsed = fuyao.parse_fuyao_index_batch_response(payload)
+        self.assertEqual(parsed["sh000001"][0]["date"], "2024-05-20")
+        self.assertAlmostEqual(parsed["sh000001"][0]["close"], 3120.68)
+        self.assertAlmostEqual(parsed["sh000001"][0]["amount"], 360000000000.0)
+        self.assertEqual(parsed["sh000852"], [])
+
+        # Typed errors: HTTP 429 / code=4001 (rate limit) and code=2001/2003 (auth)
+        with self.assertRaises(fuyao.FuyaoApiError) as cm_429:
+            fuyao.parse_fuyao_index_batch_response({}, http_status=429)
+        self.assertTrue(cm_429.exception.is_rate_limit)
+        with self.assertRaises(fuyao.FuyaoApiError) as cm_4001:
+            fuyao.parse_fuyao_index_batch_response({"code": 4001, "message": "too fast"})
+        self.assertTrue(cm_4001.exception.is_rate_limit)
+        with self.assertRaises(fuyao.FuyaoApiError) as cm_2001:
+            fuyao.parse_fuyao_index_batch_response({"code": 2001, "message": "invalid key"})
+        self.assertTrue(cm_2001.exception.is_auth_error)
+
+        # 3. 1-shot 6-index batch prefetch: 1 HTTP call serves sh000001 + sz399001 + repeat sh000001;
+        #    missing sh000852 falls through to ths without firing a 2nd Fuyao batch call
+        import pandas as pd
+
+        cif.reset_cn_index_fallback_state()
+        batch_calls: list[tuple[str, ...]] = []
+        ths_calls: list[str] = []
+
+        def _fake_batch(symbols, **kw):
+            batch_calls.append(tuple(symbols))
+            return (
+                {
+                    "sh000001": [{"date": "2026-12-10", "open": 3640.0, "close": 3652.71, "high": 3660.0, "low": 3630.0, "volume": 5e10, "amount": 8.5e11}],
+                    "sz399001": [{"date": "2026-12-10", "open": 11200.0, "close": 11250.5, "high": 11300.0, "low": 11150.0, "volume": 6e10, "amount": 9.2e11}],
+                    "sh000852": [],
+                },
+                "2021-12-17",
+                True,
+            )
+
+        def _fake_ths(symbol, **kw):
+            ths_calls.append(symbol)
+            return pd.DataFrame([{"date": "2026-12-10", "open": 6100.0, "close": 6120.0, "high": 6150.0, "low": 6080.0, "volume": 2e10, "amount": 3.0e11}])
+
+        cfg = {"FUYAO_API_KEY": "fy-test-key", "CN_INDEX_SOURCE_ORDER": "fuyao,ths,tx,em"}
+        try:
+            with mock.patch.object(fuyao, "fetch_fuyao_index_batch_rows", side_effect=_fake_batch), \
+                 mock.patch.object(cif, "fetch_from_ths_public", side_effect=_fake_ths):
+                d_sh = cif.fetch_cn_index_daily("sh000001", cfg=cfg)
+                d_sz = cif.fetch_cn_index_daily("sz399001", cfg=cfg)
+                d_sh2 = cif.fetch_cn_index_daily("sh000001", cfg=cfg)
+                d_1000 = cif.fetch_cn_index_daily("sh000852", cfg=cfg)
+            self.assertEqual(len(batch_calls), 1)
+            self.assertEqual(len(batch_calls[0]), 6)
+            self.assertAlmostEqual(float(d_sh["close"].iloc[-1]), 3652.71)
+            self.assertAlmostEqual(float(d_sz["close"].iloc[-1]), 11250.5)
+            self.assertEqual(len(d_sh2), 1)
+            self.assertEqual(ths_calls, ["sh000852"])
+            self.assertAlmostEqual(float(d_1000["close"].iloc[-1]), 6120.0)
+
+            # 4. Rate-limit error trips circuit breaker immediately and falls through to ths
+            cif.reset_cn_index_fallback_state()
+            rl_calls = 0
+
+            def _rate_limited(*a, **kw):
+                nonlocal rl_calls
+                rl_calls += 1
+                raise fuyao.FuyaoApiError("limit", code="4001", http_status=429)
+
+            ths_calls.clear()
+            with mock.patch.object(fuyao, "fetch_fuyao_index_batch_rows", side_effect=_rate_limited), \
+                 mock.patch.object(cif, "fetch_from_ths_public", side_effect=_fake_ths):
+                cif.fetch_cn_index_daily("sh000001", cfg=cfg)
+                cif.fetch_cn_index_daily("sz399001", cfg=cfg)
+            self.assertEqual(rl_calls, 1)
+            self.assertEqual(ths_calls, ["sh000001", "sz399001"])
+        finally:
+            cif.reset_cn_index_fallback_state()
+
+        # 5. Legacy v0.31.102 default CN_INDEX_SOURCE_ORDER auto-upgrades; custom order preserved; empty FUYAO_API_KEY persists
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ob, or_, ou, oc = core_config.BASE_DIR, core_config.ROOT_DIR, core_config.USER_DATA_DIR, core_config.CONFIG_FILE
+            saved_key = os.environ.get("FUYAO_API_KEY")
+            saved_ord = os.environ.get("CN_INDEX_SOURCE_ORDER")
+            try:
+                core_config.BASE_DIR = core_config.ROOT_DIR = root / "b"
+                core_config.USER_DATA_DIR = root / "u"
+                core_config.CONFIG_FILE = core_config.USER_DATA_DIR / "data_sources_config.json"
+                core_storage.atomic_write_json(core_config.CONFIG_FILE, {"CN_INDEX_SOURCE_ORDER": "ifind,ths,tx,em"})
+                self.assertEqual(core_config.load_data_source_config()["CN_INDEX_SOURCE_ORDER"], "fuyao,ifind,ths,tx,em")
+
+                core_config.save_data_source_config({"CN_INDEX_SOURCE_ORDER": "tx,ths,em", "FUYAO_API_KEY": "fy-123"})
+                self.assertEqual(core_config.load_data_source_config()["CN_INDEX_SOURCE_ORDER"], "tx,ths,em")
+                self.assertEqual(core_config.load_data_source_config()["FUYAO_API_KEY"], "fy-123")
+
+                core_config.save_data_source_config({"FUYAO_API_KEY": ""})
+                self.assertEqual(core_config.load_data_source_config()["FUYAO_API_KEY"], "")
+                self.assertNotIn("FUYAO_API_KEY", os.environ)
+            finally:
+                core_config.BASE_DIR, core_config.ROOT_DIR, core_config.USER_DATA_DIR, core_config.CONFIG_FILE = ob, or_, ou, oc
+                for k, v in (("FUYAO_API_KEY", saved_key), ("CN_INDEX_SOURCE_ORDER", saved_ord)):
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
     def test_release_workflow_collects_py_mini_racer_for_legu_valuation(self):
         wf = (ROOT / ".github/workflows/release-exe.yml").read_text(encoding="utf-8")

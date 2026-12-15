@@ -33,12 +33,14 @@ from ia_desktop.ui.widgets import make_table
 
 SOURCE_FORM_FIELDS: tuple[tuple[str, str, str], ...] = (
     ("GLOBAL_PROXY", "🌐 全局网络代理 (FRED/IMF/BIS/HKMA 等境外源，如 http://127.0.0.1:7890；留空自动探测系统代理/直连/本地端口)", "network"),
-    ("CN_INDEX_SOURCE_ORDER", "🇨🇳 A股指数与成交额容灾顺序 (ifind=同花顺iFinD, ths=同花顺公开, tx=腾讯, em=东财)", "cn_index_order"),
+    ("CN_INDEX_SOURCE_ORDER", "🇨🇳 A股指数与成交额容灾顺序 (fuyao=扶摇API, ifind=iFinD, ths=同花顺公开, tx=腾讯, em=东财)", "cn_index_order"),
+    ("FUYAO_API_KEY", "🇨🇳 同花顺扶摇 API Key (推荐！1次批量拉齐6大A股指数，后台 fuyao.aicubes.cn/admin 签发)", "fuyao"),
+    ("EP_FUYAO_BASE", "🇨🇳 同花顺扶摇 API 根地址 (默认 https://fuyao.aicubes.cn，支持自定义镜像)", "fuyao"),
     ("EP_THS_PUBLIC_LINE_BASE", "🇨🇳 同花顺公开行情日K接口 (免Token，自动绕开东财 push2 限流)", "ths_public"),
-    ("THS_IFIND_REFRESH_TOKEN", "🇨🇳 同花顺 iFinD Refresh Token (可选，留空自动使用免费同花顺公开+腾讯通道)", "ths_ifind"),
+    ("THS_IFIND_REFRESH_TOKEN", "🇨🇳 同花顺 iFinD Refresh Token (可选，留空自动使用扶摇/同花顺公开+腾讯通道)", "ths_ifind"),
     ("THS_IFIND_ACCESS_TOKEN", "🇨🇳 同花顺 iFinD Access Token (可选，优先于 Refresh Token)", "ths_ifind"),
     ("EP_TENCENT_CN_KLINE", "🇨🇳 腾讯证券 A股指数日K接口 (免Token，双保险备源)", "tencent_cn"),
-    ("TUSHARE_TOKEN", "🇨🇳 Tushare Token (可选，清空或遇限流自动秒切同花顺/腾讯/东财多源备选)", "tushare"),
+    ("TUSHARE_TOKEN", "🇨🇳 Tushare Token (可选；若为 1次/小时免费号且已配扶摇，建议点右侧 ✕ 清空跳过 61s 等待)", "tushare"),
     ("AKSHARE_ENABLED", "🇨🇳 AkShare 开关 (true/false，中国央行/A股/港股/社融)", "akshare"),
     ("HKMA_ENDPOINT", "🇭🇰 HKMA 香港金管局 (港元利率/汇率/总结余/存款/按揭)", "hkma"),
     ("BOJ_ENDPOINT", "🇯🇵 BOJ 日本央行 (日元利率/总资产/TANKAN/GDP/CPI/就业)", "boj"),
@@ -89,7 +91,7 @@ class SourcesPage(QWidget):
         lay.setSpacing(12)
 
         hdr = QHBoxLayout()
-        title = QLabel("🔌 数据来源接口中心 (全量数据接口可编辑 · 同花顺/腾讯/东财多源容灾)")
+        title = QLabel("🔌 数据来源接口中心 (全量数据接口可编辑 · 同花顺扶摇/公开/腾讯/东财多源容灾)")
         title.setStyleSheet("font-size: 18px; font-weight: bold; color: #F8FAFC;")
         btn_save = QPushButton("💾 保存全部接口配置")
         btn_save.setObjectName("PrimaryBtn")
@@ -134,7 +136,7 @@ class SourcesPage(QWidget):
 
         self.src_tabs = QTabWidget()
 
-        # ── Tab 1: 全量数据接口编辑器 (51 项逐项暴露与编辑) ──
+        # ── Tab 1: 全量数据接口编辑器 (53 项逐项暴露与编辑) ──
         ep_tab = QWidget()
         ep_lay = QVBoxLayout(ep_tab)
         ep_lay.setContentsMargins(10, 10, 10, 10)
@@ -145,7 +147,7 @@ class SourcesPage(QWidget):
         self.cmb_ep_group.addItem("全部分组", "")
         self.cmb_ep_group.currentIndexChanged.connect(self._render_endpoint_table)
         self.ed_ep_search = QLineEdit()
-        self.ed_ep_search.setPlaceholderText("🔍 按接口名 / URL / 同花顺 / AkShare 函数名筛选...")
+        self.ed_ep_search.setPlaceholderText("🔍 按接口名 / URL / 扶摇 / 同花顺 / AkShare 函数名筛选...")
         self.ed_ep_search.textChanged.connect(self._render_endpoint_table)
         btn_ep_save = QPushButton("💾 保存修改")
         btn_ep_save.setObjectName("PrimaryBtn")
@@ -225,6 +227,8 @@ class SourcesPage(QWidget):
             row_l.setSpacing(8)
             le = QLineEdit()
             le.setClearButtonEnabled(True)
+            if key == "FUYAO_API_KEY":
+                le.setPlaceholderText("粘贴在 https://fuyao.aicubes.cn/admin 签发的 X-api-key（留空自动跳过）")
             if "KEY" in key or "TOKEN" in key:
                 le.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
             le.textChanged.connect(lambda text, k=key: self._on_form_input_edited(k, text))

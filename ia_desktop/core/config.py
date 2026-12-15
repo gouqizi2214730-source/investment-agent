@@ -107,6 +107,8 @@ def load_data_source_config() -> dict[str, Any]:
         cfg["EUROSTAT_BASE_URL"] = DEFAULT_SOURCE_CONFIG["EUROSTAT_BASE_URL"]
     if "api.e-stat.go.jp" in str(cfg.get("BOJ_ESTAT_ENDPOINT", "")):
         cfg["BOJ_ESTAT_ENDPOINT"] = DEFAULT_SOURCE_CONFIG["BOJ_ESTAT_ENDPOINT"]
+    if str(cfg.get("CN_INDEX_SOURCE_ORDER", "")).strip().lower() == "ifind,ths,tx,em":
+        cfg["CN_INDEX_SOURCE_ORDER"] = DEFAULT_SOURCE_CONFIG["CN_INDEX_SOURCE_ORDER"]
 
     cfg["YF_PROXY"] = _derive_yf_proxy(cfg)
     for k, v in cfg.items():

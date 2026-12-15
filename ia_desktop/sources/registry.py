@@ -103,7 +103,7 @@ CENTRAL_BANK_INDICATOR_CATALOG: list[dict[str, str]] = [
 
 
 def list_data_sources() -> list[dict[str, Any]]:
-    """Return metadata for all 15 supported desktop data sources."""
+    """Return metadata for supported desktop data sources."""
     cfg = cfg_mod.load_data_source_config()
     return [
         {"id": "hkma", "name": "HKMA 香港金管局 (港元利率/汇率/总结余/存款/按揭)", "configured": True, "base_url": cfg.get("HKMA_ENDPOINT")},
@@ -117,8 +117,9 @@ def list_data_sources() -> list[dict[str, Any]]:
         {"id": "imf", "name": "IMF 国际货币基金组织 (WEO DataMapper 全球宏观增长预测)", "configured": True, "base_url": cfg.get("IMF_BASE_URL")},
         {"id": "worldbank", "name": "World Bank 世界银行 (全球主要经济体宏观增长与结构指标)", "configured": True, "base_url": cfg.get("WORLDBANK_BASE_URL")},
         {"id": "akshare", "name": "AkShare (中国央行LPR/SHIBOR/社融/A股/港股免密钥通道)", "configured": str(cfg.get("AKSHARE_ENABLED", "true")).lower() == "true", "base_url": "akshare://cn-hk-macro"},
+        {"id": "fuyao", "name": "同花顺扶摇 API (1次批量拉齐6大A股指数与成交额，单Key免换票)", "configured": bool(cfg.get("FUYAO_API_KEY")), "base_url": cfg.get("EP_FUYAO_BASE") or "https://fuyao.aicubes.cn"},
         {"id": "yfinance", "name": "Yahoo Finance (全球股指/大宗商品/跨市场汇率/美债期货)", "configured": str(cfg.get("YFINANCE_ENABLED", "true")).lower() == "true", "base_url": "https://query1.finance.yahoo.com"},
-        {"id": "tushare", "name": "Tushare Pro (中国金融终端，未配Token时自动由AkShare承接)", "configured": bool(cfg.get("TUSHARE_TOKEN")), "base_url": "https://api.tushare.pro"},
+        {"id": "tushare", "name": "Tushare Pro (中国金融终端，未配Token时自动由扶摇/同花顺/腾讯/东财承接)", "configured": bool(cfg.get("TUSHARE_TOKEN")), "base_url": "https://api.tushare.pro"},
         {"id": "finnhub", "name": "Finnhub Market API (可选美股与全球新闻增强)", "configured": bool(cfg.get("FINNHUB_API_KEY")), "base_url": "https://finnhub.io/api/v1"},
         {"id": "alphavantage", "name": "Alpha Vantage API (可选外汇与宏观高频增强)", "configured": bool(cfg.get("ALPHAVANTAGE_API_KEY")), "base_url": "https://www.alphavantage.co"},
     ]

@@ -160,11 +160,33 @@ ENDPOINT_CATALOG: tuple[EndpointSpec, ...] = (
         group="中国直连与终端",
         name="A股指数与成交额多源容灾顺序",
         kind="switch",
-        default_value="ifind,ths,tx,em",
+        default_value="fuyao,ifind,ths,tx,em",
         upstream_target="",
         used_by="china_market_collector.py",
-        note="逗号分隔优先级：ifind(同花顺iFinD) / ths(同花顺公开) / tx(腾讯证券) / em(东财AkShare)；任一源限流自动熔断切下一个",
+        note="逗号分隔优先级：fuyao(同花顺扶摇API) / ifind(iFinD) / ths(同花顺公开) / tx(腾讯证券) / em(东财AkShare)；任一源限流自动熔断切下一个",
         test_source_id="cn_index_order",
+    ),
+    EndpointSpec(
+        id="EP_FUYAO_BASE",
+        group="中国直连与终端",
+        name="同花顺扶摇金融数据 API 根地址 (官方推荐)",
+        kind="url",
+        default_value="https://fuyao.aicubes.cn",
+        upstream_target="",
+        used_by="china_market_collector.py",
+        note="配置 FUYAO_API_KEY 后 1 次 /api/a-share-index/prices/historical-batch 请求拉齐 6 大 A 股指数与成交额(元)，自动截断至近5年滚动窗口",
+        test_source_id="fuyao",
+    ),
+    EndpointSpec(
+        id="FUYAO_API_KEY",
+        group="中国直连与终端",
+        name="同花顺扶摇 API Key (X-api-key，推荐)",
+        kind="secret",
+        default_value="",
+        upstream_target="",
+        used_by="china_market_collector.py",
+        note="用普通同花顺账号登录 https://fuyao.aicubes.cn/admin 签发；单 Key 无需换票，当前不限累计调用次数，留空自动跳过",
+        test_source_id="fuyao",
     ),
     EndpointSpec(
         id="EP_THS_PUBLIC_LINE_BASE",
@@ -669,6 +691,14 @@ def test_single_endpoint(endpoint_id: str, value_override: str | None = None) ->
 
     cfg = load_data_source_config()
     val = value_override.strip() if value_override is not None else _effective_value(spec, cfg)
+
+    if spec.test_source_id == "fuyao":
+        from ia_desktop.sources.fuyao import test_fuyao
+
+        eff_cfg = dict(cfg)
+        if value_override is not None:
+            eff_cfg[spec.id] = val
+        return test_fuyao(eff_cfg)
 
     if spec.test_source_id and (
         spec.kind in ("secret", "proxy", "switch")

@@ -1,10 +1,11 @@
 """Multi-provider resilient A-share index daily OHLCV + turnover fallback router.
 
 Provides unit-verified (``amount`` strictly in CNY yuan) failover across:
-1. ``ifind``: 同花顺 iFinD 官方 HTTP API (``quantapi.51ifind.com/api/v1/cmd_history_quotation``)
-2. ``ths``:   同花顺免费公开行情日K (``d.10jqka.com.cn/v4/line/zs_{code}/01/{year}.js``)
-3. ``tx``:    腾讯证券日K (``proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get``)
-4. ``em``:    东方财富日K (AkShare ``index_zh_daily_em``) with push2 IP-throttle circuit breaker
+1. ``fuyao``: 同花顺扶摇金融数据 API (``fuyao.aicubes.cn``, 1-shot batch for 6 indices, rolling 5y)
+2. ``ifind``: 同花顺 iFinD 官方 HTTP API (``quantapi.51ifind.com/api/v1/cmd_history_quotation``)
+3. ``ths``:   同花顺免费公开行情日K (``d.10jqka.com.cn/v4/line/zs_{code}/01/{year}.js``)
+4. ``tx``:    腾讯证券日K (``proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get``)
+5. ``em``:    东方财富日K (AkShare ``index_zh_daily_em``) with push2 IP-throttle circuit breaker
 """
 from __future__ import annotations
 
@@ -15,12 +16,12 @@ import time
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
-DEFAULT_CN_INDEX_SOURCE_ORDER: str = "ifind,ths,tx,em"
+DEFAULT_CN_INDEX_SOURCE_ORDER: str = "fuyao,ifind,ths,tx,em"
 DEFAULT_THS_PUBLIC_LINE_BASE: str = "https://d.10jqka.com.cn/v4/line"
 DEFAULT_THS_IFIND_BASE: str = "https://quantapi.51ifind.com/api/v1"
 DEFAULT_TENCENT_CN_KLINE: str = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
 
-VALID_PROVIDERS: tuple[str, ...] = ("ifind", "ths", "tx", "em")
+VALID_PROVIDERS: tuple[str, ...] = ("fuyao", "ifind", "ths", "tx", "em")
 STANDARD_COLUMNS: list[str] = ["date", "open", "close", "high", "low", "volume", "amount"]
 
 # Verified mapping from canonical EM symbol -> 同花顺 zs_ index code (adata index_code_rel_ths)
@@ -48,6 +49,7 @@ _EM_THROTTLE_MARKERS: tuple[str, ...] = (
 )
 
 _PROVIDER_LABELS: dict[str, str] = {
+    "fuyao": "同花顺扶摇API",
     "ifind": "同花顺 iFinD API",
     "ths": "同花顺公开行情",
     "tx": "腾讯证券日K",
@@ -59,6 +61,7 @@ _PROVIDER_DISABLED: dict[str, str] = {}
 _INDEX_DF_CACHE: dict[tuple[str, str, str], tuple[float, Any]] = {}
 _INDEX_CACHE_TTL_SEC: float = 600.0
 _IFIND_TOKEN_CACHE: dict[str, tuple[str, float]] = {}  # refresh_token -> (access_token, expires_epoch)
+_FUYAO_BATCH_DONE: set[tuple[str, str]] = set()  # (start_date, end_date) already prefetched in one batch
 
 _BROWSER_UA: str = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -77,11 +80,12 @@ def _safe_print(msg: str) -> None:
 
 
 def reset_cn_index_fallback_state() -> None:
-    """Clear per-run circuit breakers, DF cache, and cached iFinD access tokens."""
+    """Clear per-run circuit breakers, DF cache, Fuyao batch flag, and cached iFinD access tokens."""
     with _STATE_LOCK:
         _PROVIDER_DISABLED.clear()
         _INDEX_DF_CACHE.clear()
         _IFIND_TOKEN_CACHE.clear()
+        _FUYAO_BATCH_DONE.clear()
 
 
 def _cfg_value(key: str, default: str = "", cfg: dict[str, Any] | None = None) -> str:
@@ -678,6 +682,73 @@ def _is_em_throttle_error(err_msg: str) -> bool:
 
 # ── Unified Failover Router ────────────────────────────────────────────────────
 
+def _fetch_from_fuyao(
+    norm: str,
+    *,
+    start_date: str = "",
+    end_date: str = "",
+    cfg: dict[str, Any] | None = None,
+) -> tuple[Any, bool]:
+    """Fetch via 同花顺扶摇 API using a 1-shot 6-index batch prefetch for core A-share indices.
+
+    Returns ``(df_or_none, already_queried_and_missing)``.
+    """
+    from ia_desktop.sources.fuyao import CORE_INDEX_SYMBOLS, DEFAULT_FUYAO_BASE, fetch_fuyao_index_batch_rows
+
+    api_key = _cfg_value("FUYAO_API_KEY", "", cfg)
+    if not api_key:
+        return None, False
+    base_url = _cfg_value("EP_FUYAO_BASE", DEFAULT_FUYAO_BASE, cfg).rstrip("/")
+    win_key = (str(start_date or ""), str(end_date or ""))
+    is_core = norm in CORE_INDEX_SYMBOLS
+
+    if is_core:
+        with _STATE_LOCK:
+            if win_key in _FUYAO_BATCH_DONE:
+                return None, True
+
+    start_ymd, end_ymd = _resolve_date_window(start_date, end_date)
+    targets: tuple[str, ...] | list[str] = CORE_INDEX_SYMBOLS if is_core else [norm]
+    rows_map, eff_start, clamped = fetch_fuyao_index_batch_rows(
+        targets,
+        start_ymd=start_ymd,
+        end_ymd=end_ymd,
+        api_key=api_key,
+        base_url=base_url,
+    )
+
+    valid_dfs: dict[str, Any] = {}
+    cached_syms: list[str] = []
+    ts_now = time.monotonic()
+    for sym in targets:
+        sym_rows = rows_map.get(sym) or []
+        if not sym_rows:
+            continue
+        sym_df = _rows_to_dataframe(sym_rows)
+        if _validate_index_df(sym_df, require_amount=(sym in ("sh000001", "sz399001"))):
+            valid_dfs[sym] = sym_df
+            cached_syms.append(sym)
+            with _STATE_LOCK:
+                _INDEX_DF_CACHE[(sym, win_key[0], win_key[1])] = (ts_now, sym_df)
+
+    if is_core:
+        with _STATE_LOCK:
+            _FUYAO_BATCH_DONE.add(win_key)
+        if clamped and cached_syms:
+            _safe_print(
+                f"  [cn-index-router] 同花顺扶摇 API 指数源端窗口上限为近5年，已自动截断起点至 {eff_start}"
+            )
+        if cached_syms:
+            _safe_print(
+                f"  [cn-index-router] 同花顺扶摇 API 1次批量拉取成功: "
+                f"{len(cached_syms)}/{len(CORE_INDEX_SYMBOLS)} 只指数 ({', '.join(cached_syms)})"
+            )
+    elif clamped and norm in valid_dfs:
+        _safe_print(f"  [cn-index-router] 同花顺扶摇 API 指数源端窗口上限为近5年，已自动截断起点至 {eff_start}")
+
+    return valid_dfs.get(norm), False
+
+
 def fetch_cn_index_daily(
     symbol: str,
     *,
@@ -688,6 +759,8 @@ def fetch_cn_index_daily(
     **extra_kwargs: Any,
 ) -> Any:
     """Fetch A-share index daily DataFrame via configured failover chain with cache & circuit breakers."""
+    from ia_desktop.sources.fuyao import FuyaoApiError
+
     norm = normalize_cn_symbol(symbol)
     cache_key = (norm, str(start_date or ""), str(end_date or ""))
     now = time.monotonic()
@@ -710,7 +783,14 @@ def fetch_cn_index_daily(
 
         try:
             df = None
-            if provider == "ifind":
+            if provider == "fuyao":
+                if not _cfg_value("FUYAO_API_KEY", "", cfg):
+                    continue
+                df, batch_missed = _fetch_from_fuyao(norm, start_date=start_date, end_date=end_date, cfg=cfg)
+                if batch_missed:
+                    errors.append(f"fuyao: 批量结果未含 {norm} 或缺少成交额")
+                    continue
+            elif provider == "ifind":
                 if not _cfg_value("THS_IFIND_REFRESH_TOKEN", "", cfg) and not _cfg_value("THS_IFIND_ACCESS_TOKEN", "", cfg):
                     continue
                 df = fetch_from_ths_ifind(norm, start_date=start_date, end_date=end_date, cfg=cfg)
@@ -738,7 +818,7 @@ def fetch_cn_index_daily(
             if is_valid:
                 with _STATE_LOCK:
                     _INDEX_DF_CACHE[cache_key] = (time.monotonic(), df)
-                if provider != "em" and hasattr(df, "columns") and len(df) > 0:
+                if provider not in ("em", "fuyao") and hasattr(df, "columns") and len(df) > 0:
                     last_d = str(df["date"].iloc[-1])[:10]
                     _safe_print(
                         f"  [cn-index-router] {norm} 已通过 {_PROVIDER_LABELS.get(provider, provider)}({provider}) 获取"
@@ -749,7 +829,16 @@ def fetch_cn_index_daily(
         except Exception as exc:
             err_s = str(exc)
             errors.append(f"{provider}: {err_s[:140]}")
-            if provider == "em" and _is_em_throttle_error(err_s):
+            if provider == "fuyao" and isinstance(exc, FuyaoApiError):
+                if exc.is_rate_limit:
+                    with _STATE_LOCK:
+                        _PROVIDER_DISABLED["fuyao"] = "429/4001频率超限"
+                    _safe_print("  [cn-index-router] 同花顺扶摇 API 触发限流(429/4001)，已熔断避免重试并切往备选源")
+                elif exc.is_auth_error:
+                    with _STATE_LOCK:
+                        _PROVIDER_DISABLED["fuyao"] = f"鉴权失败({exc.code})"
+                    _safe_print(f"  [cn-index-router] 同花顺扶摇 API Key 无效/无权限(code={exc.code})，已熔断并切往备选源")
+            elif provider == "em" and _is_em_throttle_error(err_s):
                 with _STATE_LOCK:
                     _PROVIDER_DISABLED["em"] = "push2限流/断连"
                 _safe_print("  [cn-index-router] 东财 push2 触发限流/断连，已熔断东财通道并切往备选源")
