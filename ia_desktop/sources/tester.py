@@ -15,7 +15,7 @@ from ia_desktop.sources.parsers import compact_errors, parse_fred_csv
 ALL_TEST_SOURCE_IDS: tuple[str, ...] = (
     "hkma", "boj", "boj_estat", "fed", "fred", "ecb", "eurostat",
     "bis", "imf", "worldbank", "akshare", "fuyao", "ths_public",
-    "ths_ifind", "tencent_cn", "tushare", "yfinance", "finnhub", "alphavantage",
+    "tencent_cn", "tushare", "yfinance", "finnhub", "alphavantage",
 )
 
 
@@ -148,11 +148,6 @@ def test_data_source(source_id: str) -> dict[str, Any]:
 
         return test_fuyao(cfg)
 
-    if source_id == "ths_ifind":
-        from ia_desktop.sources.cn_index_fallback import test_ths_ifind
-
-        return test_ths_ifind(cfg)
-
     if source_id == "ths_public":
         from ia_desktop.sources.cn_index_fallback import test_ths_public
 
@@ -168,15 +163,13 @@ def test_data_source(source_id: str) -> dict[str, Any]:
 
         order = parse_source_order(cfg=cfg)
         has_fuyao = bool(cfg.get("FUYAO_API_KEY"))
-        has_ifind = bool(cfg.get("THS_IFIND_REFRESH_TOKEN") or cfg.get("THS_IFIND_ACCESS_TOKEN"))
         return {
             "id": source_id,
             "ok": True,
             "status": 200,
             "message": (
                 f"OK — 当前 A股指数容灾顺序: {' → '.join(order)} "
-                f"(扶摇 API Key: {'已配置' if has_fuyao else '未配置，自动跳过'} | "
-                f"iFinD Token: {'已配置' if has_ifind else '未配置，自动跳过'})"
+                f"(扶摇 API Key: {'已配置' if has_fuyao else '未配置，自动跳过'})"
             ),
         }
 

@@ -632,17 +632,18 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
                 else:
                     os.environ["TUSHARE_TOKEN"] = saved_tok
 
-    def test_cn_index_fallback_ths_ifind_tencent_parsers_and_em_failover(self):
+    def test_cn_index_fallback_ths_tencent_parsers_and_em_failover(self):
         import pandas as pd
         from ia_desktop.sources import cn_index_fallback as cif
 
-        # 1. Symbol mapping
+        # 1. Symbol mapping & provider list (iFinD removed; Fuyao/THS public/Tencent/EM remain)
         self.assertEqual(cif.normalize_cn_symbol("000001.SH"), "sh000001")
         self.assertEqual(cif.to_ths_index_code("sh000001"), "1A0001")
         self.assertEqual(cif.to_ths_index_code("sz399001"), "399001")
         self.assertEqual(cif.to_ths_index_code("sh000300"), "1B0300")
-        self.assertEqual(cif.to_ifind_code("sh000001"), "000001.SH")
-        self.assertEqual(cif.to_ifind_code("sz399006"), "399006.SZ")
+        self.assertEqual(cif.DEFAULT_CN_INDEX_SOURCE_ORDER, "fuyao,ths,tx,em")
+        self.assertNotIn("ifind", cif.VALID_PROVIDERS)
+        self.assertEqual(cif.parse_source_order("ifind,tx,ths"), ["tx", "ths"])
 
         # 2. 同花顺公开行情 JSONP parser (amount in CNY yuan)
         ths_jsonp = (
@@ -656,29 +657,7 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
         self.assertAlmostEqual(ths_rows[-1]["close"], 3652.71)
         self.assertAlmostEqual(ths_rows[-1]["amount"], 851880000000.0)  # 8518.8 亿元 = 8.5188e11 元
 
-        # 3. 同花顺 iFinD HTTP API parser (column-major, amount in CNY yuan)
-        ifind_payload = {
-            "errorcode": 0,
-            "errmsg": "",
-            "tables": [{
-                "thscode": "000001.SH",
-                "time": ["2026-12-09", "2026-12-10"],
-                "table": {
-                    "open": [3610.0, 3641.0],
-                    "high": [3655.0, 3660.0],
-                    "low": [3605.0, 3635.0],
-                    "close": [3640.5, 3652.71],
-                    "volume": [51000000000.0, 56000000000.0],
-                    "amount": [780000000000.0, 851880000000.0],
-                },
-            }],
-        }
-        ifind_rows = cif.parse_ifind_history_response(ifind_payload)
-        self.assertEqual(len(ifind_rows), 2)
-        self.assertAlmostEqual(ifind_rows[-1]["amount"], 851880000000.0)
-        self.assertEqual(cif.parse_ifind_history_response({"errorcode": -4001, "tables": []}), [])
-
-        # 4. 腾讯证券 JSONP parser (amount in 万元 -> ×10000 -> 元)
+        # 3. 腾讯证券 JSONP parser (amount in 万元 -> ×10000 -> 元)
         tx_jsonp = (
             'kline_dayqfq={"code":0,"data":{"sz399001":{"day":['
             '["2026-12-10","11200.0","11250.5","11300.0","11150.0","600000000",{},"1.5","92000000.0"]'
@@ -691,7 +670,7 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
         self.assertAlmostEqual(tx_rows[0]["amount"], 920000000000.0)  # 9200亿元 in 元
         self.assertAlmostEqual(tx_rows[0]["volume"], 60000000000.0)   # 手 -> 股
 
-        # 5. Router failover: EM push2 throttle trips circuit breaker once, switches to THS, and caches repeat queries
+        # 4. Router failover: EM push2 throttle trips circuit breaker once, switches to THS, and caches repeat queries
         cif.reset_cn_index_fallback_state()
         em_calls: list[str] = []
         ths_calls: list[str] = []
@@ -733,22 +712,38 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
             cif.reset_cn_index_fallback_state()
 
     def test_sources_page_token_clearing_and_ths_endpoints_exposed(self):
-        from ia_desktop.sources import endpoints
+        import ast
+        from ia_desktop.sources import endpoints, tester
+        from ia_desktop.ui.bridge import parse_endpoint_test_result
 
-        self.assertGreaterEqual(len(endpoints.ENDPOINT_CATALOG), 52)
+        self.assertGreaterEqual(len(endpoints.ENDPOINT_CATALOG), 50)
         for key in (
             "CN_INDEX_SOURCE_ORDER",
             "EP_FUYAO_BASE",
             "FUYAO_API_KEY",
             "EP_THS_PUBLIC_LINE_BASE",
-            "EP_THS_IFIND_BASE",
-            "THS_IFIND_REFRESH_TOKEN",
-            "THS_IFIND_ACCESS_TOKEN",
             "EP_TENCENT_CN_KLINE",
         ):
             self.assertIn(key, endpoints.ENDPOINT_BY_ID)
-        for clear_key in ("TUSHARE_TOKEN", "FUYAO_API_KEY", "THS_IFIND_REFRESH_TOKEN", "THS_IFIND_ACCESS_TOKEN"):
+        for removed_key in ("EP_THS_IFIND_BASE", "THS_IFIND_REFRESH_TOKEN", "THS_IFIND_ACCESS_TOKEN"):
+            self.assertNotIn(removed_key, endpoints.ENDPOINT_BY_ID)
+        self.assertNotIn("ths_ifind", tester.ALL_TEST_SOURCE_IDS)
+        for clear_key in ("TUSHARE_TOKEN", "FUYAO_API_KEY"):
             self.assertIn(clear_key, core_config._CLEARABLE_KEYS)
+
+        # Tab 1 single-endpoint test crosses TaskRunner's Signal(str, str) boundary via JSON
+        ok_flag, ok_msg = parse_endpoint_test_result('{"id":"AK_INDEX_DAILY_EM","ok":true,"status":200,"message":"OK — parsed"}', None)
+        self.assertTrue(ok_flag)
+        self.assertEqual(ok_msg, "OK — parsed")
+        fail_flag, fail_msg = parse_endpoint_test_result('{"ok":false,"message":"401 invalid"}', None)
+        self.assertFalse(fail_flag)
+        self.assertEqual(fail_msg, "401 invalid")
+        err_flag, err_msg = parse_endpoint_test_result("", "timeout")
+        self.assertFalse(err_flag)
+        self.assertEqual(err_msg, "timeout")
+        raw_flag, raw_msg = parse_endpoint_test_result("not-json", None)
+        self.assertFalse(raw_flag)
+        self.assertEqual(raw_msg, "not-json")
 
         src = (ROOT / "ia_desktop/ui/pages/sources_page.py").read_text(encoding="utf-8")
         self.assertIn("def _commit_pending_edits", src)
@@ -756,7 +751,17 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
         self.assertIn("setClearButtonEnabled(True)", src)
         self.assertIn("le.textChanged.connect", src)
         self.assertIn("FUYAO_API_KEY", src)
+        self.assertIn("parse_endpoint_test_result", src)
+        self.assertNotIn("ifind", src.lower())
         self.assertNotIn('cfg.get(k) or os.environ.get(k, "")', src)
+
+        # Guard against future run_bg _job() returning a raw dict across Signal(str, str)
+        for page_path in sorted((ROOT / "ia_desktop/ui/pages").glob("*.py")):
+            tree = ast.parse(page_path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef) and node.name == "_job" and node.returns is not None:
+                    ret_src = ast.unparse(node.returns)
+                    self.assertNotIn("dict", ret_src, f"{page_path.name}:{node.lineno} _job returns {ret_src}; must serialize to str")
 
     def test_fuyao_api_parsers_5y_clamp_batch_prefetch_and_config_upgrade(self):
         from datetime import datetime
@@ -884,7 +889,7 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
         finally:
             cif.reset_cn_index_fallback_state()
 
-        # 5. Legacy v0.31.102 default CN_INDEX_SOURCE_ORDER auto-upgrades; custom order preserved; empty FUYAO_API_KEY persists
+        # 5. Legacy CN_INDEX_SOURCE_ORDER defaults/ifind entries migrate cleanly; removed iFinD keys dropped; empty FUYAO_API_KEY persists
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ob, or_, ou, oc = core_config.BASE_DIR, core_config.ROOT_DIR, core_config.USER_DATA_DIR, core_config.CONFIG_FILE
@@ -894,8 +899,29 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
                 core_config.BASE_DIR = core_config.ROOT_DIR = root / "b"
                 core_config.USER_DATA_DIR = root / "u"
                 core_config.CONFIG_FILE = core_config.USER_DATA_DIR / "data_sources_config.json"
-                core_storage.atomic_write_json(core_config.CONFIG_FILE, {"CN_INDEX_SOURCE_ORDER": "ifind,ths,tx,em"})
-                self.assertEqual(core_config.load_data_source_config()["CN_INDEX_SOURCE_ORDER"], "fuyao,ifind,ths,tx,em")
+                os.environ["THS_IFIND_REFRESH_TOKEN"] = "stale-tok"
+                core_storage.atomic_write_json(
+                    core_config.CONFIG_FILE,
+                    {
+                        "CN_INDEX_SOURCE_ORDER": "ifind,ths,tx,em",
+                        "EP_THS_IFIND_BASE": "https://quantapi.51ifind.com/api/v1",
+                        "THS_IFIND_REFRESH_TOKEN": "stale-tok",
+                    },
+                )
+                loaded_102 = core_config.load_data_source_config()
+                self.assertEqual(loaded_102["CN_INDEX_SOURCE_ORDER"], "fuyao,ths,tx,em")
+                self.assertNotIn("EP_THS_IFIND_BASE", loaded_102)
+                self.assertNotIn("THS_IFIND_REFRESH_TOKEN", loaded_102)
+                self.assertNotIn("THS_IFIND_REFRESH_TOKEN", os.environ)
+
+                core_storage.atomic_write_json(core_config.CONFIG_FILE, {"CN_INDEX_SOURCE_ORDER": "fuyao,ifind,ths,tx,em"})
+                self.assertEqual(core_config.load_data_source_config()["CN_INDEX_SOURCE_ORDER"], "fuyao,ths,tx,em")
+
+                core_storage.atomic_write_json(core_config.CONFIG_FILE, {"CN_INDEX_SOURCE_ORDER": "ifind,tx,ths,fuyao,em"})
+                self.assertEqual(core_config.load_data_source_config()["CN_INDEX_SOURCE_ORDER"], "tx,ths,fuyao,em")
+
+                core_storage.atomic_write_json(core_config.CONFIG_FILE, {"CN_INDEX_SOURCE_ORDER": "ifind"})
+                self.assertEqual(core_config.load_data_source_config()["CN_INDEX_SOURCE_ORDER"], "fuyao,ths,tx,em")
 
                 core_config.save_data_source_config({"CN_INDEX_SOURCE_ORDER": "tx,ths,em", "FUYAO_API_KEY": "fy-123"})
                 self.assertEqual(core_config.load_data_source_config()["CN_INDEX_SOURCE_ORDER"], "tx,ths,em")

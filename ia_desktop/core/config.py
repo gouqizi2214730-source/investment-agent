@@ -107,8 +107,17 @@ def load_data_source_config() -> dict[str, Any]:
         cfg["EUROSTAT_BASE_URL"] = DEFAULT_SOURCE_CONFIG["EUROSTAT_BASE_URL"]
     if "api.e-stat.go.jp" in str(cfg.get("BOJ_ESTAT_ENDPOINT", "")):
         cfg["BOJ_ESTAT_ENDPOINT"] = DEFAULT_SOURCE_CONFIG["BOJ_ESTAT_ENDPOINT"]
-    if str(cfg.get("CN_INDEX_SOURCE_ORDER", "")).strip().lower() == "ifind,ths,tx,em":
+    for removed_key in ("EP_THS_IFIND_BASE", "THS_IFIND_REFRESH_TOKEN", "THS_IFIND_ACCESS_TOKEN"):
+        cfg.pop(removed_key, None)
+        os.environ.pop(removed_key, None)
+
+    raw_order = str(cfg.get("CN_INDEX_SOURCE_ORDER", "")).strip()
+    order_parts = [p.strip().lower() for p in raw_order.replace(";", ",").split(",") if p.strip()]
+    if order_parts in (["ifind", "ths", "tx", "em"], ["fuyao", "ifind", "ths", "tx", "em"]):
         cfg["CN_INDEX_SOURCE_ORDER"] = DEFAULT_SOURCE_CONFIG["CN_INDEX_SOURCE_ORDER"]
+    elif "ifind" in order_parts:
+        cleaned_parts = [p for p in order_parts if p != "ifind"]
+        cfg["CN_INDEX_SOURCE_ORDER"] = ",".join(cleaned_parts) if cleaned_parts else DEFAULT_SOURCE_CONFIG["CN_INDEX_SOURCE_ORDER"]
 
     cfg["YF_PROXY"] = _derive_yf_proxy(cfg)
     for k, v in cfg.items():

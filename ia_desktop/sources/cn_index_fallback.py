@@ -2,10 +2,9 @@
 
 Provides unit-verified (``amount`` strictly in CNY yuan) failover across:
 1. ``fuyao``: 同花顺扶摇金融数据 API (``fuyao.aicubes.cn``, 1-shot batch for 6 indices, rolling 5y)
-2. ``ifind``: 同花顺 iFinD 官方 HTTP API (``quantapi.51ifind.com/api/v1/cmd_history_quotation``)
-3. ``ths``:   同花顺免费公开行情日K (``d.10jqka.com.cn/v4/line/zs_{code}/01/{year}.js``)
-4. ``tx``:    腾讯证券日K (``proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get``)
-5. ``em``:    东方财富日K (AkShare ``index_zh_daily_em``) with push2 IP-throttle circuit breaker
+2. ``ths``:   同花顺免费公开行情日K (``d.10jqka.com.cn/v4/line/zs_{code}/01/{year}.js``)
+3. ``tx``:    腾讯证券日K (``proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get``)
+4. ``em``:    东方财富日K (AkShare ``index_zh_daily_em``) with push2 IP-throttle circuit breaker
 """
 from __future__ import annotations
 
@@ -16,12 +15,11 @@ import time
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
-DEFAULT_CN_INDEX_SOURCE_ORDER: str = "fuyao,ifind,ths,tx,em"
+DEFAULT_CN_INDEX_SOURCE_ORDER: str = "fuyao,ths,tx,em"
 DEFAULT_THS_PUBLIC_LINE_BASE: str = "https://d.10jqka.com.cn/v4/line"
-DEFAULT_THS_IFIND_BASE: str = "https://quantapi.51ifind.com/api/v1"
 DEFAULT_TENCENT_CN_KLINE: str = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
 
-VALID_PROVIDERS: tuple[str, ...] = ("fuyao", "ifind", "ths", "tx", "em")
+VALID_PROVIDERS: tuple[str, ...] = ("fuyao", "ths", "tx", "em")
 STANDARD_COLUMNS: list[str] = ["date", "open", "close", "high", "low", "volume", "amount"]
 
 # Verified mapping from canonical EM symbol -> 同花顺 zs_ index code (adata index_code_rel_ths)
@@ -50,7 +48,6 @@ _EM_THROTTLE_MARKERS: tuple[str, ...] = (
 
 _PROVIDER_LABELS: dict[str, str] = {
     "fuyao": "同花顺扶摇API",
-    "ifind": "同花顺 iFinD API",
     "ths": "同花顺公开行情",
     "tx": "腾讯证券日K",
     "em": "东方财富(AkShare)",
@@ -60,7 +57,6 @@ _STATE_LOCK = threading.RLock()
 _PROVIDER_DISABLED: dict[str, str] = {}
 _INDEX_DF_CACHE: dict[tuple[str, str, str], tuple[float, Any]] = {}
 _INDEX_CACHE_TTL_SEC: float = 600.0
-_IFIND_TOKEN_CACHE: dict[str, tuple[str, float]] = {}  # refresh_token -> (access_token, expires_epoch)
 _FUYAO_BATCH_DONE: set[tuple[str, str]] = set()  # (start_date, end_date) already prefetched in one batch
 
 _BROWSER_UA: str = (
@@ -80,11 +76,10 @@ def _safe_print(msg: str) -> None:
 
 
 def reset_cn_index_fallback_state() -> None:
-    """Clear per-run circuit breakers, DF cache, Fuyao batch flag, and cached iFinD access tokens."""
+    """Clear per-run circuit breakers, DF cache, and Fuyao batch prefetch flag."""
     with _STATE_LOCK:
         _PROVIDER_DISABLED.clear()
         _INDEX_DF_CACHE.clear()
-        _IFIND_TOKEN_CACHE.clear()
         _FUYAO_BATCH_DONE.clear()
 
 
@@ -136,21 +131,6 @@ def to_ths_index_code(symbol: str) -> str:
         if norm.startswith(prefix):
             return norm[len(prefix):]
     return norm
-
-
-def to_ifind_code(symbol: str) -> str:
-    """Map canonical symbol (e.g. ``sh000001``) to 同花顺 iFinD code (e.g. ``000001.SH``)."""
-    raw = str(symbol or "").strip().upper()
-    if "." in raw:
-        return raw
-    norm = normalize_cn_symbol(symbol)
-    if norm.startswith("sh"):
-        return f"{norm[2:]}.SH"
-    if norm.startswith("sz"):
-        return f"{norm[2:]}.SZ"
-    if norm.startswith("bj"):
-        return f"{norm[2:]}.BJ"
-    return f"{norm}.SH"
 
 
 def _resolve_date_window(start_date: str = "", end_date: str = "") -> tuple[str, str]:
@@ -303,51 +283,6 @@ def parse_ths_jsonp_rows(text: str) -> list[dict[str, Any]]:
     return rows
 
 
-def parse_ifind_history_response(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    """Parse 同花顺 iFinD ``cmd_history_quotation`` JSON response into standardized rows (``amount`` in CNY yuan)."""
-    if not isinstance(payload, dict):
-        raise ValueError("iFinD 响应格式非法")
-    err_code = payload.get("errorcode", 0)
-    if str(err_code) == "-4001":
-        return []
-    if str(err_code) not in ("0", ""):
-        raise RuntimeError(f"iFinD errorcode={err_code}: {payload.get('errmsg', '')}")
-    tables = payload.get("tables") or []
-    if not tables or not isinstance(tables[0], dict):
-        return []
-    t0 = tables[0]
-    times = t0.get("time") or []
-    table = t0.get("table") or {}
-    opens = table.get("open") or []
-    highs = table.get("high") or []
-    lows = table.get("low") or []
-    closes = table.get("close") or []
-    volumes = table.get("volume") or []
-    amounts = table.get("amount") or []
-
-    rows: list[dict[str, Any]] = []
-    for idx, dt_raw in enumerate(times):
-        d_iso = _fmt_iso_date(dt_raw)
-        c_v = _to_float(closes[idx]) if idx < len(closes) else None
-        if not d_iso or c_v is None or c_v <= 0:
-            continue
-        o_v = _to_float(opens[idx]) if idx < len(opens) else None
-        h_v = _to_float(highs[idx]) if idx < len(highs) else None
-        l_v = _to_float(lows[idx]) if idx < len(lows) else None
-        vol = _to_float(volumes[idx]) if idx < len(volumes) else None
-        amt = _to_float(amounts[idx]) if idx < len(amounts) else None
-        rows.append({
-            "date": d_iso,
-            "open": o_v if o_v is not None else c_v,
-            "close": c_v,
-            "high": h_v if h_v is not None else c_v,
-            "low": l_v if l_v is not None else c_v,
-            "volume": vol if vol is not None else 0.0,
-            "amount": amt if amt is not None else 0.0,
-        })
-    return rows
-
-
 def parse_tencent_kline_payload(text: str, symbol: str) -> list[dict[str, Any]]:
     """Parse 腾讯证券 ``newfqkline/get`` JSONP payload into standardized rows.
 
@@ -415,127 +350,6 @@ def _build_ths_cookie_header() -> str:
     except Exception:
         pass
     return ""
-
-
-def _get_ifind_access_token(
-    base_url: str,
-    refresh_token: str,
-    access_token: str,
-    *,
-    force_refresh: bool = False,
-) -> str:
-    """Resolve an active 同花顺 iFinD ``access_token`` (direct token or refreshed via ``refresh_token``)."""
-    if access_token and not force_refresh:
-        return access_token
-    if not refresh_token:
-        return ""
-    now = time.time()
-    if not force_refresh:
-        with _STATE_LOCK:
-            cached = _IFIND_TOKEN_CACHE.get(refresh_token)
-            if cached and cached[1] > now + 3600:
-                return cached[0]
-
-    url = f"{base_url.rstrip('/')}/get_access_token"
-    sess = _direct_requests_session()
-    try:
-        # Vendor quirk verified against live quantapi.51ifind.com: header is ContentType (no hyphen)
-        resp = sess.post(
-            url,
-            headers={
-                "ContentType": "application/json",
-                "refresh_token": refresh_token,
-                "User-Agent": _BROWSER_UA,
-            },
-            json={},
-            timeout=15.0,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-    finally:
-        sess.close()
-
-    if str(data.get("errorcode", -1)) != "0":
-        raise RuntimeError(
-            f"iFinD get_access_token 失败 (code={data.get('errorcode')}): {data.get('errmsg', '')}"
-        )
-    inner = data.get("data") or {}
-    tok = str(inner.get("access_token") or "").strip()
-    if not tok:
-        raise RuntimeError("iFinD get_access_token 返回空 access_token")
-    exp_ts = now + 6 * 86400
-    exp_str = str(inner.get("expired_time") or "").strip()
-    if exp_str:
-        try:
-            exp_ts = datetime.strptime(exp_str[:19], "%Y-%m-%d %H:%M:%S").timestamp()
-        except Exception:
-            pass
-    with _STATE_LOCK:
-        _IFIND_TOKEN_CACHE[refresh_token] = (tok, exp_ts)
-    return tok
-
-
-def fetch_from_ths_ifind(
-    symbol: str,
-    *,
-    start_date: str = "",
-    end_date: str = "",
-    cfg: dict[str, Any] | None = None,
-) -> Any:
-    """Fetch A-share index daily OHLCV + amount (CNY yuan) via 同花顺 iFinD HTTP API."""
-    refresh_tok = _cfg_value("THS_IFIND_REFRESH_TOKEN", "", cfg)
-    access_tok = _cfg_value("THS_IFIND_ACCESS_TOKEN", "", cfg)
-    if not refresh_tok and not access_tok:
-        return None
-    base_url = _cfg_value("EP_THS_IFIND_BASE", DEFAULT_THS_IFIND_BASE, cfg).rstrip("/")
-    start_ymd, end_ymd = _resolve_date_window(start_date, end_date)
-    start_iso = _fmt_iso_date(start_ymd)
-    end_iso = _fmt_iso_date(end_ymd)
-    ifind_code = to_ifind_code(symbol)
-
-    tok = _get_ifind_access_token(base_url, refresh_tok, access_tok)
-    url = f"{base_url}/cmd_history_quotation"
-    body = {
-        "codes": ifind_code,
-        "indicators": "open,high,low,close,volume,amount",
-        "startdate": start_iso,
-        "enddate": end_iso,
-        "functionpara": {"Fill": "Original"},
-    }
-    sess = _direct_requests_session()
-    try:
-        resp = sess.post(
-            url,
-            headers={
-                "Content-Type": "application/json",
-                "access_token": tok,
-                "User-Agent": _BROWSER_UA,
-            },
-            json=body,
-            timeout=20.0,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        # Retry once with a fresh access_token when token expired (-1302/-1301) and refresh_token exists
-        if str(data.get("errorcode", 0)) in ("-1301", "-1302") and refresh_tok:
-            tok = _get_ifind_access_token(base_url, refresh_tok, "", force_refresh=True)
-            resp = sess.post(
-                url,
-                headers={
-                    "Content-Type": "application/json",
-                    "access_token": tok,
-                    "User-Agent": _BROWSER_UA,
-                },
-                json=body,
-                timeout=20.0,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-    finally:
-        sess.close()
-
-    rows = parse_ifind_history_response(data)
-    return _rows_to_dataframe(rows)
 
 
 def fetch_from_ths_public(
@@ -790,10 +604,6 @@ def fetch_cn_index_daily(
                 if batch_missed:
                     errors.append(f"fuyao: 批量结果未含 {norm} 或缺少成交额")
                     continue
-            elif provider == "ifind":
-                if not _cfg_value("THS_IFIND_REFRESH_TOKEN", "", cfg) and not _cfg_value("THS_IFIND_ACCESS_TOKEN", "", cfg):
-                    continue
-                df = fetch_from_ths_ifind(norm, start_date=start_date, end_date=end_date, cfg=cfg)
             elif provider == "ths":
                 df = fetch_from_ths_public(norm, start_date=start_date, end_date=end_date, cfg=cfg)
             elif provider == "tx":
@@ -846,48 +656,11 @@ def fetch_cn_index_daily(
                 with _STATE_LOCK:
                     _PROVIDER_DISABLED["ths"] = "403/IP限制"
                 _safe_print("  [cn-index-router] 同花顺公开行情返回 403/IP限制，已熔断并切往下一备选源")
-            elif provider == "ifind" and any(k in err_s for k in ("get_access_token", "-1301", "-1302", "-4210")):
-                with _STATE_LOCK:
-                    _PROVIDER_DISABLED["ifind"] = err_s[:60]
-                _safe_print(f"  [cn-index-router] 同花顺 iFinD 异常({err_s[:60]})，自动回落至免费多源通道")
 
     raise RuntimeError(f"A股指数 {norm} 全部备选源均失败: {' | '.join(errors) or '无可用数据源'}")
 
 
 # ── GUI Live Connectivity Testers ──────────────────────────────────────────────
-
-def test_ths_ifind(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Verify 同花顺 iFinD HTTP API token exchange and live ``000001.SH`` query."""
-    refresh_tok = _cfg_value("THS_IFIND_REFRESH_TOKEN", "", cfg)
-    access_tok = _cfg_value("THS_IFIND_ACCESS_TOKEN", "", cfg)
-    if not refresh_tok and not access_tok:
-        return {
-            "id": "ths_ifind",
-            "ok": True,
-            "status": 200,
-            "message": "OK (可选付费/试用终端；未配 Token 时自动由同花顺免费公开行情 + 腾讯证券承接)",
-        }
-    t0 = time.monotonic()
-    try:
-        end_d = datetime.now().strftime("%Y%m%d")
-        start_d = (datetime.now() - timedelta(days=15)).strftime("%Y%m%d")
-        df = fetch_from_ths_ifind("sh000001", start_date=start_d, end_date=end_d, cfg=cfg)
-        ms = int((time.monotonic() - t0) * 1000)
-        if _validate_index_df(df, require_amount=True):
-            last = df.iloc[-1]
-            amt_bn = float(last["amount"]) / 1e8
-            return {
-                "id": "ths_ifind",
-                "ok": True,
-                "status": 200,
-                "message": (
-                    f"OK (200, {ms}ms) — 同花顺 iFinD HTTP API 连通正常 "
-                    f"(上证 {float(last['close']):.2f} / 成交额 {amt_bn:.1f}亿 @ {last['date']})"
-                ),
-            }
-        return {"id": "ths_ifind", "ok": False, "status": 500, "message": "同花顺 iFinD 返回空数据或缺少成交额字段"}
-    except Exception as exc:
-        return {"id": "ths_ifind", "ok": False, "status": 401, "message": f"同花顺 iFinD 测试失败: {exc}"}
 
 
 def test_ths_public(cfg: dict[str, Any] | None = None) -> dict[str, Any]:

@@ -124,6 +124,22 @@ def format_cli_output(raw_text: str) -> str:
     return "\n".join(lines)
 
 
+def parse_endpoint_test_result(res: Any, err: str | None) -> tuple[bool, str]:
+    """Decode a ``TaskRunner`` (``Signal(str, str)``) payload returned by ``test_single_endpoint``."""
+    if err:
+        return False, str(err)
+    parsed: Any = res
+    if isinstance(res, str):
+        try:
+            parsed = json.loads(res)
+        except Exception:
+            parsed = res
+    if isinstance(parsed, dict):
+        ok = bool(parsed.get("ok"))
+        return ok, str(parsed.get("message") or ("OK" if ok else "失败"))
+    return False, str(res)
+
+
 def read_json(rel_path: str, default: Any = None) -> Any:
     """Read a JSON artifact searching ``engine_root_dir()``, ``BASE_DIR``, and ``ROOT_DIR``."""
     return read_json_from_roots(rel_path, (engine_root_dir(), BASE_DIR, ROOT_DIR), default=default)

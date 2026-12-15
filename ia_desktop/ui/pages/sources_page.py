@@ -1,6 +1,7 @@
 """Page 5: Full Editable Data Endpoints Editor, Quick Config Form, Registry Table, Tests & Incremental Update."""
 from __future__ import annotations
 
+import json
 import os
 import threading
 from datetime import datetime
@@ -27,18 +28,22 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ia_desktop.ui.bridge import format_cli_output, get_data_sources, py_cmd, run_subprocess
+from ia_desktop.ui.bridge import (
+    format_cli_output,
+    get_data_sources,
+    parse_endpoint_test_result,
+    py_cmd,
+    run_subprocess,
+)
 from ia_desktop.ui.pages.base import AppContext
 from ia_desktop.ui.widgets import make_table
 
 SOURCE_FORM_FIELDS: tuple[tuple[str, str, str], ...] = (
     ("GLOBAL_PROXY", "🌐 全局网络代理 (FRED/IMF/BIS/HKMA 等境外源，如 http://127.0.0.1:7890；留空自动探测系统代理/直连/本地端口)", "network"),
-    ("CN_INDEX_SOURCE_ORDER", "🇨🇳 A股指数与成交额容灾顺序 (fuyao=扶摇API, ifind=iFinD, ths=同花顺公开, tx=腾讯, em=东财)", "cn_index_order"),
+    ("CN_INDEX_SOURCE_ORDER", "🇨🇳 A股指数与成交额容灾顺序 (fuyao=扶摇API, ths=同花顺公开, tx=腾讯, em=东财)", "cn_index_order"),
     ("FUYAO_API_KEY", "🇨🇳 同花顺扶摇 API Key (推荐！1次批量拉齐6大A股指数，后台 fuyao.aicubes.cn/admin 签发)", "fuyao"),
     ("EP_FUYAO_BASE", "🇨🇳 同花顺扶摇 API 根地址 (默认 https://fuyao.aicubes.cn，支持自定义镜像)", "fuyao"),
     ("EP_THS_PUBLIC_LINE_BASE", "🇨🇳 同花顺公开行情日K接口 (免Token，自动绕开东财 push2 限流)", "ths_public"),
-    ("THS_IFIND_REFRESH_TOKEN", "🇨🇳 同花顺 iFinD Refresh Token (可选，留空自动使用扶摇/同花顺公开+腾讯通道)", "ths_ifind"),
-    ("THS_IFIND_ACCESS_TOKEN", "🇨🇳 同花顺 iFinD Access Token (可选，优先于 Refresh Token)", "ths_ifind"),
     ("EP_TENCENT_CN_KLINE", "🇨🇳 腾讯证券 A股指数日K接口 (免Token，双保险备源)", "tencent_cn"),
     ("TUSHARE_TOKEN", "🇨🇳 Tushare Token (可选；若为 1次/小时免费号且已配扶摇，建议点右侧 ✕ 清空跳过 61s 等待)", "tushare"),
     ("AKSHARE_ENABLED", "🇨🇳 AkShare 开关 (true/false，中国央行/A股/港股/社融)", "akshare"),
@@ -136,7 +141,7 @@ class SourcesPage(QWidget):
 
         self.src_tabs = QTabWidget()
 
-        # ── Tab 1: 全量数据接口编辑器 (53 项逐项暴露与编辑) ──
+        # ── Tab 1: 全量数据接口编辑器 (50 项逐项暴露与编辑) ──
         ep_tab = QWidget()
         ep_lay = QVBoxLayout(ep_tab)
         ep_lay.setContentsMargins(10, 10, 10, 10)
@@ -199,11 +204,13 @@ class SourcesPage(QWidget):
         hdr_ep = self.tbl_endpoints.horizontalHeader()
         hdr_ep.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         hdr_ep.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        hdr_ep.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr_ep.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
         hdr_ep.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        hdr_ep.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        hdr_ep.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
         hdr_ep.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
         self.tbl_endpoints.setColumnWidth(1, 240)
+        self.tbl_endpoints.setColumnWidth(2, 96)
+        self.tbl_endpoints.setColumnWidth(4, 88)
         self.tbl_endpoints.setColumnWidth(5, 76)
         self.tbl_endpoints.itemChanged.connect(self._on_endpoint_item_changed)
         ep_lay.addWidget(self.tbl_endpoints, 1)
@@ -455,19 +462,15 @@ class SourcesPage(QWidget):
         self.sources_log.appendPlainText(f"\n>>> 测试数据接口 [{ep_name}] ({ep_id}) = {val_snapshot or '(空)'}")
         data_sources = get_data_sources()
 
-        def _job() -> dict[str, Any]:
+        def _job() -> str:
             if data_sources and hasattr(data_sources, "test_single_endpoint"):
-                return data_sources.test_single_endpoint(ep_id, value_override=val_snapshot)
-            return {"id": ep_id, "ok": False, "message": "test_single_endpoint 不可用"}
-
-        def _done(res: Any, err: str | None) -> None:
-            if err:
-                ok, msg = False, err
-            elif isinstance(res, dict):
-                ok = bool(res.get("ok"))
-                msg = str(res.get("message") or ("OK" if ok else "失败"))
+                payload = data_sources.test_single_endpoint(ep_id, value_override=val_snapshot)
             else:
-                ok, msg = False, str(res)
+                payload = {"id": ep_id, "ok": False, "message": "test_single_endpoint 不可用"}
+            return json.dumps(payload, ensure_ascii=False, default=str)
+
+        def _done(res: str, err: str | None) -> None:
+            ok, msg = parse_endpoint_test_result(res, err)
             icon = "✅" if ok else "❌"
             self._endpoint_status_text[ep_id] = (f"{icon} 正常" if ok else f"{icon} 异常", "#10B981" if ok else "#F87171")
             if ep_id in self._visible_endpoint_ids:

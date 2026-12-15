@@ -160,10 +160,10 @@ ENDPOINT_CATALOG: tuple[EndpointSpec, ...] = (
         group="中国直连与终端",
         name="A股指数与成交额多源容灾顺序",
         kind="switch",
-        default_value="fuyao,ifind,ths,tx,em",
+        default_value="fuyao,ths,tx,em",
         upstream_target="",
         used_by="china_market_collector.py",
-        note="逗号分隔优先级：fuyao(同花顺扶摇API) / ifind(iFinD) / ths(同花顺公开) / tx(腾讯证券) / em(东财AkShare)；任一源限流自动熔断切下一个",
+        note="逗号分隔优先级：fuyao(同花顺扶摇API) / ths(同花顺公开) / tx(腾讯证券) / em(东财AkShare)；任一源限流自动熔断切下一个",
         test_source_id="cn_index_order",
     ),
     EndpointSpec(
@@ -198,39 +198,6 @@ ENDPOINT_CATALOG: tuple[EndpointSpec, ...] = (
         used_by="china_market_collector.py",
         note="免密钥同花顺指数日K与成交额(元)，自动映射 1A0001/399001/399006/1B0300/1B0905/1B0852，绕开东财 push2 IP 限流",
         test_source_id="ths_public",
-    ),
-    EndpointSpec(
-        id="EP_THS_IFIND_BASE",
-        group="中国直连与终端",
-        name="同花顺 iFinD 官方 HTTP API 根地址",
-        kind="url",
-        default_value="https://quantapi.51ifind.com/api/v1",
-        upstream_target="",
-        used_by="china_market_collector.py",
-        note="配置 THS_IFIND_REFRESH_TOKEN 或 THS_IFIND_ACCESS_TOKEN 后优先使用 iFinD 历史行情接口",
-        test_source_id="ths_ifind",
-    ),
-    EndpointSpec(
-        id="THS_IFIND_REFRESH_TOKEN",
-        group="中国直连与终端",
-        name="同花顺 iFinD Refresh Token (可选)",
-        kind="secret",
-        default_value="",
-        upstream_target="",
-        used_by="china_market_collector.py",
-        note="同花顺 iFinD 长期 refresh_token，自动换取并缓存 7 天 access_token；留空则自动使用免费同花顺公开/腾讯通道",
-        test_source_id="ths_ifind",
-    ),
-    EndpointSpec(
-        id="THS_IFIND_ACCESS_TOKEN",
-        group="中国直连与终端",
-        name="同花顺 iFinD Access Token (可选，优先于 Refresh)",
-        kind="secret",
-        default_value="",
-        upstream_target="",
-        used_by="china_market_collector.py",
-        note="如已手动获取 7 天有效期的 access_token 可直接填写；留空时将使用 Refresh Token 自动换取",
-        test_source_id="ths_ifind",
     ),
     EndpointSpec(
         id="EP_TENCENT_CN_KLINE",
@@ -702,7 +669,7 @@ def test_single_endpoint(endpoint_id: str, value_override: str | None = None) ->
 
     if spec.test_source_id and (
         spec.kind in ("secret", "proxy", "switch")
-        or spec.test_source_id in ("ths_public", "ths_ifind", "tencent_cn")
+        or spec.test_source_id in ("ths_public", "tencent_cn")
         or val == spec.default_value
     ):
         from ia_desktop.sources.tester import test_data_source
