@@ -156,14 +156,80 @@ ENDPOINT_CATALOG: tuple[EndpointSpec, ...] = (
         note="通过系统 curl 直连 POST 获取社融增量",
     ),
     EndpointSpec(
-        id="TUSHARE_TOKEN",
+        id="CN_INDEX_SOURCE_ORDER",
         group="中国直连与终端",
-        name="Tushare Pro Token (可选，留空/无效自动切免费源)",
+        name="A股指数与成交额多源容灾顺序",
+        kind="switch",
+        default_value="ifind,ths,tx,em",
+        upstream_target="",
+        used_by="china_market_collector.py",
+        note="逗号分隔优先级：ifind(同花顺iFinD) / ths(同花顺公开) / tx(腾讯证券) / em(东财AkShare)；任一源限流自动熔断切下一个",
+        test_source_id="cn_index_order",
+    ),
+    EndpointSpec(
+        id="EP_THS_PUBLIC_LINE_BASE",
+        group="中国直连与终端",
+        name="同花顺公开行情 A股指数日K接口 (免Token)",
+        kind="url",
+        default_value="https://d.10jqka.com.cn/v4/line",
+        upstream_target="",
+        used_by="china_market_collector.py",
+        note="免密钥同花顺指数日K与成交额(元)，自动映射 1A0001/399001/399006/1B0300/1B0905/1B0852，绕开东财 push2 IP 限流",
+        test_source_id="ths_public",
+    ),
+    EndpointSpec(
+        id="EP_THS_IFIND_BASE",
+        group="中国直连与终端",
+        name="同花顺 iFinD 官方 HTTP API 根地址",
+        kind="url",
+        default_value="https://quantapi.51ifind.com/api/v1",
+        upstream_target="",
+        used_by="china_market_collector.py",
+        note="配置 THS_IFIND_REFRESH_TOKEN 或 THS_IFIND_ACCESS_TOKEN 后优先使用 iFinD 历史行情接口",
+        test_source_id="ths_ifind",
+    ),
+    EndpointSpec(
+        id="THS_IFIND_REFRESH_TOKEN",
+        group="中国直连与终端",
+        name="同花顺 iFinD Refresh Token (可选)",
         kind="secret",
         default_value="",
         upstream_target="",
         used_by="china_market_collector.py",
-        note="如遇『您的token不对』请清空或更换有效 Token；清空后秒切东财/腾讯免费源",
+        note="同花顺 iFinD 长期 refresh_token，自动换取并缓存 7 天 access_token；留空则自动使用免费同花顺公开/腾讯通道",
+        test_source_id="ths_ifind",
+    ),
+    EndpointSpec(
+        id="THS_IFIND_ACCESS_TOKEN",
+        group="中国直连与终端",
+        name="同花顺 iFinD Access Token (可选，优先于 Refresh)",
+        kind="secret",
+        default_value="",
+        upstream_target="",
+        used_by="china_market_collector.py",
+        note="如已手动获取 7 天有效期的 access_token 可直接填写；留空时将使用 Refresh Token 自动换取",
+        test_source_id="ths_ifind",
+    ),
+    EndpointSpec(
+        id="EP_TENCENT_CN_KLINE",
+        group="中国直连与终端",
+        name="腾讯证券 A股指数日K与成交额接口 (免Token)",
+        kind="url",
+        default_value="https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get",
+        upstream_target="https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get",
+        used_by="china_market_collector.py",
+        note="免费境内直连 A股指数日K与成交额(自动万元→元换算)，作为同花顺/东财双保险备源",
+        test_source_id="tencent_cn",
+    ),
+    EndpointSpec(
+        id="TUSHARE_TOKEN",
+        group="中国直连与终端",
+        name="Tushare Pro Token (可选，留空/限流自动切同花顺+腾讯)",
+        kind="secret",
+        default_value="",
+        upstream_target="",
+        used_by="china_market_collector.py",
+        note="如遇『您的token不对』或『1次/小时频率超限』请清空 Token；清空后秒切同花顺/腾讯/东财多源容灾",
         test_source_id="tushare",
     ),
     # ── 3. 美国美联储与 FRED ──
@@ -604,7 +670,11 @@ def test_single_endpoint(endpoint_id: str, value_override: str | None = None) ->
     cfg = load_data_source_config()
     val = value_override.strip() if value_override is not None else _effective_value(spec, cfg)
 
-    if spec.test_source_id and (spec.kind in ("secret", "proxy", "switch") or val == spec.default_value):
+    if spec.test_source_id and (
+        spec.kind in ("secret", "proxy", "switch")
+        or spec.test_source_id in ("ths_public", "ths_ifind", "tencent_cn")
+        or val == spec.default_value
+    ):
         from ia_desktop.sources.tester import test_data_source
 
         return test_data_source(spec.test_source_id)

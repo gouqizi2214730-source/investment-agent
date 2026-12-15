@@ -33,6 +33,13 @@ from ia_desktop.ui.widgets import make_table
 
 SOURCE_FORM_FIELDS: tuple[tuple[str, str, str], ...] = (
     ("GLOBAL_PROXY", "🌐 全局网络代理 (FRED/IMF/BIS/HKMA 等境外源，如 http://127.0.0.1:7890；留空自动探测系统代理/直连/本地端口)", "network"),
+    ("CN_INDEX_SOURCE_ORDER", "🇨🇳 A股指数与成交额容灾顺序 (ifind=同花顺iFinD, ths=同花顺公开, tx=腾讯, em=东财)", "cn_index_order"),
+    ("EP_THS_PUBLIC_LINE_BASE", "🇨🇳 同花顺公开行情日K接口 (免Token，自动绕开东财 push2 限流)", "ths_public"),
+    ("THS_IFIND_REFRESH_TOKEN", "🇨🇳 同花顺 iFinD Refresh Token (可选，留空自动使用免费同花顺公开+腾讯通道)", "ths_ifind"),
+    ("THS_IFIND_ACCESS_TOKEN", "🇨🇳 同花顺 iFinD Access Token (可选，优先于 Refresh Token)", "ths_ifind"),
+    ("EP_TENCENT_CN_KLINE", "🇨🇳 腾讯证券 A股指数日K接口 (免Token，双保险备源)", "tencent_cn"),
+    ("TUSHARE_TOKEN", "🇨🇳 Tushare Token (可选，清空或遇限流自动秒切同花顺/腾讯/东财多源备选)", "tushare"),
+    ("AKSHARE_ENABLED", "🇨🇳 AkShare 开关 (true/false，中国央行/A股/港股/社融)", "akshare"),
     ("HKMA_ENDPOINT", "🇭🇰 HKMA 香港金管局 (港元利率/汇率/总结余/存款/按揭)", "hkma"),
     ("BOJ_ENDPOINT", "🇯🇵 BOJ 日本央行 (日元利率/总资产/TANKAN/GDP/CPI/就业)", "boj"),
     ("BOJ_ESTAT_ENDPOINT", "🇯🇵 日本财务省 MOF / 统计局 (JGB 2Y/5Y/10Y/30Y 实时国债曲线)", "boj_estat"),
@@ -43,8 +50,6 @@ SOURCE_FORM_FIELDS: tuple[tuple[str, str, str], ...] = (
     ("IMF_BASE_URL", "🌐 IMF 国际货币基金组织 (WEO DataMapper 全球 GDP 增速预测)", "imf"),
     ("WORLDBANK_BASE_URL", "🌐 World Bank 世界银行 (全球主要经济体宏观增长数据库)", "worldbank"),
     ("FRED_API_KEY", "FRED API Key (可选，留空自动启用美联储免密钥公开通道)", "fred"),
-    ("TUSHARE_TOKEN", "Tushare Token (可选，留空或无效自动由 AkShare 承接)", "tushare"),
-    ("AKSHARE_ENABLED", "AkShare 开关 (true/false，中国央行/A股/港股/社融)", "akshare"),
     ("YAHOO_PROXY", "Yahoo Finance 本地代理 (如 127.0.0.1:7890)", "yfinance"),
     ("FINNHUB_API_KEY", "Finnhub API Key (可选)", "finnhub"),
     ("ALPHAVANTAGE_API_KEY", "AlphaVantage API Key (可选)", "alphavantage"),
@@ -56,7 +61,7 @@ _KIND_BADGES: dict[str, str] = {
     "akshare": "AkShare",
     "secret": "密钥/Token",
     "proxy": "网络代理",
-    "switch": "开关",
+    "switch": "开关/路由",
 }
 
 
@@ -74,6 +79,7 @@ class SourcesPage(QWidget):
         self._endpoint_status_text: dict[str, tuple[str, str]] = {}
         self._visible_endpoint_ids: list[str] = []
         self._updating_ep_table: bool = False
+        self._updating_form_inputs: bool = False
         self._loaded: bool = False
         self._build_ui()
 
@@ -83,7 +89,7 @@ class SourcesPage(QWidget):
         lay.setSpacing(12)
 
         hdr = QHBoxLayout()
-        title = QLabel("🔌 数据来源接口中心 (全量数据接口可编辑 · 110 项指标映射)")
+        title = QLabel("🔌 数据来源接口中心 (全量数据接口可编辑 · 同花顺/腾讯/东财多源容灾)")
         title.setStyleSheet("font-size: 18px; font-weight: bold; color: #F8FAFC;")
         btn_save = QPushButton("💾 保存全部接口配置")
         btn_save.setObjectName("PrimaryBtn")
@@ -128,7 +134,7 @@ class SourcesPage(QWidget):
 
         self.src_tabs = QTabWidget()
 
-        # ── Tab 1: 全量数据接口编辑器 (45 项逐项暴露与编辑) ──
+        # ── Tab 1: 全量数据接口编辑器 (51 项逐项暴露与编辑) ──
         ep_tab = QWidget()
         ep_lay = QVBoxLayout(ep_tab)
         ep_lay.setContentsMargins(10, 10, 10, 10)
@@ -139,7 +145,7 @@ class SourcesPage(QWidget):
         self.cmb_ep_group.addItem("全部分组", "")
         self.cmb_ep_group.currentIndexChanged.connect(self._render_endpoint_table)
         self.ed_ep_search = QLineEdit()
-        self.ed_ep_search.setPlaceholderText("🔍 按接口名 / URL / AkShare 函数名 / 脚本名筛选...")
+        self.ed_ep_search.setPlaceholderText("🔍 按接口名 / URL / 同花顺 / AkShare 函数名筛选...")
         self.ed_ep_search.textChanged.connect(self._render_endpoint_table)
         btn_ep_save = QPushButton("💾 保存修改")
         btn_ep_save.setObjectName("PrimaryBtn")
@@ -147,6 +153,8 @@ class SourcesPage(QWidget):
         btn_ep_test = QPushButton("⚡ 测试选中接口")
         btn_ep_test.setObjectName("SuccessBtn")
         btn_ep_test.clicked.connect(self._test_selected_endpoint)
+        btn_ep_clear_one = QPushButton("🗑 清空选中值")
+        btn_ep_clear_one.clicked.connect(self._clear_selected_endpoint)
         btn_ep_reset_one = QPushButton("↩ 恢复选中默认")
         btn_ep_reset_one.clicked.connect(self._reset_selected_endpoint)
         btn_ep_reset_all = QPushButton("↩ 全部恢复默认")
@@ -157,6 +165,7 @@ class SourcesPage(QWidget):
             self.ed_ep_search,
             btn_ep_save,
             btn_ep_test,
+            btn_ep_clear_one,
             btn_ep_reset_one,
             btn_ep_reset_all,
         ):
@@ -165,7 +174,7 @@ class SourcesPage(QWidget):
         ep_lay.addLayout(ep_bar)
 
         ep_tip = QLabel(
-            "💡 双击「当前接口地址 / 函数名 / 配置值」列即可直接编辑任意 HTTP URL、AkShare 函数名（如 index_zh_daily_em / interest_rate_lpr_em）、代理或 Token；点击「保存修改」即刻写入 .env 与配置文件并生效于全部采集脚本。"
+            "💡 双击「当前接口地址 / 函数名 / 配置值」列即可直接编辑任意 HTTP URL、同花顺/腾讯容灾顺序、AkShare 函数名、代理或 Token；选中 Token/代理行可点「🗑 清空选中值」一键清空并持久化保存。"
         )
         ep_tip.setWordWrap(True)
         ep_tip.setStyleSheet("color: #94A3B8; font-size: 12px;")
@@ -215,9 +224,10 @@ class SourcesPage(QWidget):
             row_l.setContentsMargins(0, 0, 0, 0)
             row_l.setSpacing(8)
             le = QLineEdit()
+            le.setClearButtonEnabled(True)
             if "KEY" in key or "TOKEN" in key:
                 le.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
-            le.textEdited.connect(lambda text, k=key: self._on_form_input_edited(k, text))
+            le.textChanged.connect(lambda text, k=key: self._on_form_input_edited(k, text))
             self.src_inputs[key] = le
             btn_single = QPushButton("⚡ 测试此接口")
             btn_single.setFixedWidth(115)
@@ -238,9 +248,22 @@ class SourcesPage(QWidget):
         self.src_tabs.addTab(self.sources_log, "📜 连通性测试 / 增量更新 / doctor 输出")
         lay.addWidget(self.src_tabs, 1)
 
+    def _set_form_input_text(self, key: str, value: str) -> None:
+        le = self.src_inputs.get(key)
+        if le is None or le.text() == value:
+            return
+        self._updating_form_inputs = True
+        try:
+            le.setText(value)
+        finally:
+            self._updating_form_inputs = False
+
     def _on_form_input_edited(self, key: str, text: str) -> None:
+        if self._updating_form_inputs:
+            return
         val = text.strip()
         self._endpoint_values[key] = val
+        self._endpoint_status_text.pop(key, None)
         if key in self._visible_endpoint_ids:
             row_idx = self._visible_endpoint_ids.index(key)
             self._updating_ep_table = True
@@ -261,8 +284,7 @@ class SourcesPage(QWidget):
         new_val = item.text().strip()
         self._endpoint_values[ep_id] = new_val
         self._endpoint_status_text.pop(ep_id, None)
-        if ep_id in self.src_inputs and self.src_inputs[ep_id].text().strip() != new_val:
-            self.src_inputs[ep_id].setText(new_val)
+        self._set_form_input_text(ep_id, new_val)
         self._updating_ep_table = True
         try:
             self._refresh_row_status_cell(item.row(), ep_id)
@@ -270,6 +292,45 @@ class SourcesPage(QWidget):
             self._updating_ep_table = False
         self.lbl_ep_status.setText(f"✏️ 已修改 [{ep_id}]（尚未保存，请点击「保存修改」持久化生效）")
         self.lbl_ep_status.setStyleSheet("color: #F59E0B; font-size: 12px; padding: 4px 2px;")
+
+    def _commit_pending_edits(self) -> None:
+        """Flush any active QTableWidget inline cell editor and reconcile the active tab's live widgets."""
+        viewport = self.tbl_endpoints.viewport()
+        active_editor: QLineEdit | None = None
+        if viewport is not None:
+            for child in viewport.findChildren(QLineEdit):
+                if child.isVisible():
+                    active_editor = child
+                    break
+        if active_editor is not None:
+            row_idx = self.tbl_endpoints.currentRow()
+            if 0 <= row_idx < len(self._visible_endpoint_ids):
+                ep_id = self._visible_endpoint_ids[row_idx]
+                live_val = active_editor.text().strip()
+                self._endpoint_values[ep_id] = live_val
+                self._updating_ep_table = True
+                try:
+                    item = self.tbl_endpoints.item(row_idx, 3)
+                    if item is not None:
+                        item.setText(live_val)
+                finally:
+                    self._updating_ep_table = False
+                self._set_form_input_text(ep_id, live_val)
+            active_editor.clearFocus()
+            self.tbl_endpoints.setCurrentCell(-1, -1)
+
+        cur_tab = self.src_tabs.currentIndex()
+        if cur_tab == 1:
+            for k, le in self.src_inputs.items():
+                live_val = le.text().strip()
+                self._endpoint_values[k] = live_val
+        elif cur_tab == 0:
+            for row_idx, ep_id in enumerate(self._visible_endpoint_ids):
+                item = self.tbl_endpoints.item(row_idx, 3)
+                if item is not None:
+                    live_val = item.text().strip()
+                    self._endpoint_values[ep_id] = live_val
+                    self._set_form_input_text(ep_id, live_val)
 
     def _refresh_row_status_cell(self, row_idx: int, ep_id: str) -> None:
         st_item = self.tbl_endpoints.item(row_idx, 4)
@@ -419,22 +480,45 @@ class SourcesPage(QWidget):
 
         self.ctx.run_bg(f"测试接口 {ep_id}", _job, _done)
 
+    def _clear_selected_endpoint(self) -> None:
+        ep_id, ep_name = self._selected_endpoint_id()
+        self._commit_pending_edits()
+        if not ep_id:
+            self.lbl_ep_status.setText("⚠️ 请先在表格中选中一行（如 Tushare Token / 代理）再点击清空。")
+            self.lbl_ep_status.setStyleSheet("color: #F59E0B; font-size: 12px; padding: 4px 2px;")
+            return
+        dflt = self._endpoint_defaults.get(ep_id, "")
+        if dflt != "":
+            self.lbl_ep_status.setText(
+                f"ℹ️ [{ep_name}] 为必填默认接口地址，清空后会自动恢复默认值；如需重置请点「↩ 恢复选中默认」。"
+            )
+            self.lbl_ep_status.setStyleSheet("color: #F59E0B; font-size: 12px; padding: 4px 2px;")
+            return
+        self._endpoint_values[ep_id] = ""
+        self._endpoint_status_text.pop(ep_id, None)
+        self._set_form_input_text(ep_id, "")
+        self._render_endpoint_table()
+        self.save_config()
+        self.lbl_ep_status.setText(f"🗑 已彻底清空 [{ep_name}] ({ep_id}) 并持久化保存，不会再自动恢复。")
+        self.lbl_ep_status.setStyleSheet("color: #10B981; font-size: 12px; padding: 4px 2px;")
+
     def _reset_selected_endpoint(self) -> None:
         ep_id, ep_name = self._selected_endpoint_id()
+        self._commit_pending_edits()
         if not ep_id:
             self.lbl_ep_status.setText("⚠️ 请先选中一行再恢复默认。")
             return
         dflt = self._endpoint_defaults.get(ep_id, "")
         self._endpoint_values[ep_id] = dflt
         self._endpoint_status_text.pop(ep_id, None)
-        if ep_id in self.src_inputs:
-            self.src_inputs[ep_id].setText(dflt)
+        self._set_form_input_text(ep_id, dflt)
         self._render_endpoint_table()
         self.save_config()
         self.lbl_ep_status.setText(f"↩ 已将 [{ep_name}] 恢复为默认值并保存: {dflt or '(空)'}")
         self.lbl_ep_status.setStyleSheet("color: #10B981; font-size: 12px; padding: 4px 2px;")
 
     def _reset_all_endpoints(self) -> None:
+        self._commit_pending_edits()
         for row in self._endpoint_rows:
             ep_id = str(row["id"])
             # Preserve user API keys & proxies unless explicitly cleared; reset all URL & AkShare endpoints
@@ -442,11 +526,10 @@ class SourcesPage(QWidget):
                 dflt = self._endpoint_defaults.get(ep_id, "")
                 self._endpoint_values[ep_id] = dflt
                 self._endpoint_status_text.pop(ep_id, None)
-                if ep_id in self.src_inputs:
-                    self.src_inputs[ep_id].setText(dflt)
+                self._set_form_input_text(ep_id, dflt)
         self._render_endpoint_table()
         self.save_config()
-        self.lbl_ep_status.setText("↩ 已将全部 HTTP URL / AkShare 接口恢复为最新内置默认值并保存（已保留个人 API Key 与代理设置）。")
+        self.lbl_ep_status.setText("↩ 已将全部 HTTP URL / AkShare / 容灾路由恢复为最新内置默认值并保存（已保留个人 API Key 与代理设置）。")
         self.lbl_ep_status.setStyleSheet("color: #10B981; font-size: 12px; padding: 4px 2px;")
 
     def load_data(self) -> None:
@@ -457,8 +540,14 @@ class SourcesPage(QWidget):
                 cfg = data_sources.load_data_source_config() or {}
             except Exception:
                 cfg = {}
-        for k, le in self.src_inputs.items():
-            le.setText(str(cfg.get(k) or os.environ.get(k, "")))
+        self._updating_form_inputs = True
+        try:
+            for k, le in self.src_inputs.items():
+                # Respect explicitly cleared empty string ("") in cfg; never resurrect stale os.environ
+                val = str(cfg[k]) if (k in cfg and cfg[k] is not None) else os.environ.get(k, "")
+                le.setText(val)
+        finally:
+            self._updating_form_inputs = False
 
         if data_sources and hasattr(data_sources, "list_all_endpoints"):
             try:
@@ -504,9 +593,9 @@ class SourcesPage(QWidget):
     def save_config(self) -> None:
         if not self._loaded:
             return
+        self._commit_pending_edits()
         vals: dict[str, str] = dict(self._endpoint_values)
         for k, le in self.src_inputs.items():
-            # Keep quick form inputs authoritative if endpoint table didn't load yet
             if k not in vals:
                 vals[k] = le.text().strip()
         for k, v in vals.items():
@@ -522,8 +611,7 @@ class SourcesPage(QWidget):
                     for k in list(self._endpoint_values.keys()):
                         if k in saved and isinstance(saved[k], str):
                             self._endpoint_values[k] = saved[k]
-                            if k in self.src_inputs and self.src_inputs[k].text().strip() != saved[k]:
-                                self.src_inputs[k].setText(saved[k])
+                            self._set_form_input_text(k, saved[k])
             except Exception as exc:
                 self.sources_log.appendPlainText(f"保存失败: {exc}")
                 self.lbl_ep_status.setText(f"❌ 保存失败: {exc}")

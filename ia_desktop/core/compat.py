@@ -481,6 +481,11 @@ _TUSHARE_AUTH_FAIL_MARKERS: tuple[str, ...] = (
 _TUSHARE_PERM_FAIL_MARKERS: tuple[str, ...] = (
     "每天最多访问",
     "没有接口访问权限",
+    "频率超限",
+    "次/小时",
+    "每小时",
+    "次/天",
+    "每天最多",
 )
 _AKSHARE_ORIGINALS: dict[str, Any] = {}
 _LPR_COLUMN_ALIASES: dict[str, str] = {
@@ -499,10 +504,28 @@ def reset_tushare_circuit_breaker() -> None:
     _TUSHARE_INDEX_DAILY_DISABLED = False
 
 
+def _tushare_explicitly_cleared() -> bool:
+    """Return True when the user explicitly saved an empty ``TUSHARE_TOKEN`` in desktop config."""
+    if os.environ.get("TUSHARE_TOKEN", "").strip():
+        return False
+    try:
+        from ia_desktop.core import config as cfg_mod
+        from ia_desktop.core.storage import read_json_file
+
+        saved = read_json_file(cfg_mod.CONFIG_FILE, default=None)
+        if isinstance(saved, dict) and "TUSHARE_TOKEN" in saved:
+            return not str(saved.get("TUSHARE_TOKEN") or "").strip()
+    except Exception:
+        pass
+    return False
+
+
 def _has_tushare_credentials() -> bool:
     """Return True when a Tushare Pro token is configured in env or standard user credential files."""
     if os.environ.get("TUSHARE_TOKEN", "").strip():
         return True
+    if _tushare_explicitly_cleared():
+        return False
     try:
         home = Path.home()
         if (home / "tk.csv").is_file() or (home / ".tushare.yaml").is_file():
@@ -538,13 +561,13 @@ def patch_tushare_no_token_sleep_bypass() -> None:
                 if not announced:
                     announced = True
                     reason_cn = (
-                        "Tushare Token 无效或配额已满"
+                        "Tushare Token 无效或配额/频率已达上限"
                         if (_TUSHARE_AUTH_FAILED or _TUSHARE_INDEX_DAILY_DISABLED)
                         else "未配置 TUSHARE_TOKEN"
                     )
                     try:
                         print(
-                            f"  [fast-fallback] {reason_cn}，自动跳过后续 61s Tushare 限流空等，直转免费东财/腾讯备源",
+                            f"  [fast-fallback] {reason_cn}，自动跳过后续 61s Tushare 限流空等，直转同花顺/腾讯/东财多源容灾备源",
                             flush=True,
                         )
                     except Exception:
@@ -576,8 +599,41 @@ def _wrap_lpr_df_compat(fn: Any) -> Any:
     return _lpr_compat
 
 
+def _wrap_cn_index_daily_router(em_fn: Any, *, target_name: str, cfg: dict[str, Any] | None = None) -> Any:
+    """Route ``ak.stock_zh_index_daily_em`` through multi-provider 同花顺/腾讯/东财容灾路由."""
+
+    def _routed_index_daily(*args: Any, **kwargs: Any) -> Any:
+        symbol = str(kwargs.get("symbol") if "symbol" in kwargs else (args[0] if args else "")).strip()
+        start_date = str(kwargs.get("start_date") if "start_date" in kwargs else (args[1] if len(args) > 1 else ""))
+        end_date = str(kwargs.get("end_date") if "end_date" in kwargs else (args[2] if len(args) > 2 else ""))
+
+        # If user explicitly edited AK_INDEX_DAILY_EM to a custom AkShare function, honor it first
+        if target_name != "index_zh_daily_em" and callable(em_fn):
+            try:
+                res = em_fn(*args, **kwargs)
+                if res is not None and (not hasattr(res, "__len__") or len(res) > 0):
+                    return res
+            except Exception:
+                pass
+
+        from ia_desktop.sources.cn_index_fallback import fetch_cn_index_daily
+
+        extra = {k: v for k, v in kwargs.items() if k not in ("symbol", "start_date", "end_date")}
+        return fetch_cn_index_daily(
+            symbol=symbol,
+            start_date=start_date,
+            end_date=end_date,
+            em_fn=em_fn,
+            cfg=cfg,
+            **extra,
+        )
+
+    setattr(_routed_index_daily, "_ia_ak_wrapped", True)
+    return _routed_index_daily
+
+
 def apply_akshare_compat(ak_mod: Any, cfg: dict[str, Any] | None = None) -> None:
-    """Bind AkShare 1.20.x renamed functions & user-editable API overrides onto ``akshare``."""
+    """Bind AkShare 1.20.x renamed functions, user-editable API overrides, and multi-source A-share failover onto ``akshare``."""
     from ia_desktop.sources.endpoints import get_akshare_function_map
 
     fn_map = get_akshare_function_map(cfg)
@@ -598,6 +654,13 @@ def apply_akshare_compat(ak_mod: Any, cfg: dict[str, Any] | None = None) -> None
                     target_fn = cand
             except Exception:
                 target_fn = None
+        if upstream_name == "stock_zh_index_daily_em":
+            setattr(
+                ak_mod,
+                upstream_name,
+                _wrap_cn_index_daily_router(target_fn, target_name=target_name, cfg=cfg),
+            )
+            continue
         if target_fn is None:
             continue
         if upstream_name == "macro_china_lpr":
@@ -606,8 +669,21 @@ def apply_akshare_compat(ak_mod: Any, cfg: dict[str, Any] | None = None) -> None
             setattr(ak_mod, upstream_name, target_fn)
 
 
+class _DisabledTushareClient:
+    """Fast-fail stub client used when the user explicitly cleared ``TUSHARE_TOKEN`` (blocks stale ``~/tk.csv``)."""
+
+    def query(self, api_name: str, fields: str = "", **kwargs: Any) -> Any:
+        del fields, kwargs
+        raise RuntimeError(f"Tushare Token 已清空（跳过 {api_name}，直转同花顺/腾讯/东财多源免费通道）")
+
+    def __getattr__(self, api_name: str) -> Any:
+        if api_name.startswith("_"):
+            raise AttributeError(api_name)
+        return lambda **kwargs: self.query(api_name, **kwargs)
+
+
 def apply_tushare_compat(ts_mod: Any) -> None:
-    """Wrap ``tushare.pro_api`` to trip the fast circuit breaker on permanent auth/token/daily-quota errors."""
+    """Wrap ``tushare.pro_api`` to trip the fast circuit breaker on permanent auth/token/hourly-or-daily-quota errors."""
     orig_pro_api = getattr(ts_mod, "pro_api", None)
     if not callable(orig_pro_api) or getattr(orig_pro_api, "_ia_ts_patched", False):
         return
@@ -620,9 +696,9 @@ def apply_tushare_compat(ts_mod: Any) -> None:
         def _guarded_query(api_name: str, fields: str = "", **kwargs: Any) -> Any:
             global _TUSHARE_AUTH_FAILED, _TUSHARE_INDEX_DAILY_DISABLED
             if _TUSHARE_AUTH_FAILED:
-                raise RuntimeError("Tushare token 无效（已熔断，跳过重复请求直转免费源）")
+                raise RuntimeError("Tushare token 无效或已清空（已熔断，跳过重复请求直转同花顺/腾讯/东财源）")
             if _TUSHARE_INDEX_DAILY_DISABLED and api_name == "index_daily":
-                raise RuntimeError("Tushare index_daily 配额/权限不足（已熔断，直转免费源）")
+                raise RuntimeError("Tushare index_daily 配额/频率已达上限（已熔断，直转同花顺/腾讯/东财源）")
             try:
                 return orig_query(api_name, fields, **kwargs)
             except Exception as exc:
@@ -643,6 +719,10 @@ def apply_tushare_compat(ts_mod: Any) -> None:
 
     def _patched_pro_api(*args: Any, **kwargs: Any) -> Any:
         global _TUSHARE_AUTH_FAILED
+        tok_arg = str((args[0] if args else kwargs.get("token", "")) or "").strip()
+        if not tok_arg and _tushare_explicitly_cleared():
+            _TUSHARE_AUTH_FAILED = True
+            return _DisabledTushareClient()
         try:
             return _wrap_client(orig_pro_api(*args, **kwargs))
         except Exception as exc:
@@ -719,6 +799,12 @@ def patch_akshare_and_tushare_compat() -> None:
 
         def _on_cfg_saved() -> None:
             reset_tushare_circuit_breaker()
+            try:
+                from ia_desktop.sources.cn_index_fallback import reset_cn_index_fallback_state
+
+                reset_cn_index_fallback_state()
+            except Exception:
+                pass
             if "akshare" in sys.modules:
                 try:
                     apply_akshare_compat(sys.modules["akshare"])

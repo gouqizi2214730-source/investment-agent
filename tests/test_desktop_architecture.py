@@ -465,8 +465,10 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
 
         saved_orig = dict(compat._AKSHARE_ORIGINALS)
         compat._AKSHARE_ORIGINALS.clear()
+        from ia_desktop.sources import cn_index_fallback
+        cn_index_fallback.reset_cn_index_fallback_state()
         try:
-            compat.apply_akshare_compat(fake_ak, cfg={})
+            compat.apply_akshare_compat(fake_ak, cfg={"CN_INDEX_SOURCE_ORDER": "em"})
             self.assertEqual(fake_ak.stock_zh_index_daily_em(symbol="sh000001"), "em:sh000001")
             self.assertEqual(fake_ak.stock_hk_index_daily_em(symbol="HSAHP"), "hk_em:HSAHP")
             self.assertEqual(fake_ak.stock_hk_index_daily_sina(symbol="HSAHP"), "hk_sina:HSAHP")
@@ -476,9 +478,11 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
             self.assertEqual(lpr_df["LPR5Y"], [3.5])
 
             # User edits AK_INDEX_DAILY_EM in GUI to index_zh_daily_tx
+            cn_index_fallback.reset_cn_index_fallback_state()
             compat.apply_akshare_compat(fake_ak, cfg={"AK_INDEX_DAILY_EM": "index_zh_daily_tx"})
             self.assertEqual(fake_ak.stock_zh_index_daily_em(symbol="sh000001"), "tx:sh000001")
         finally:
+            cn_index_fallback.reset_cn_index_fallback_state()
             compat._AKSHARE_ORIGINALS.clear()
             compat._AKSHARE_ORIGINALS.update(saved_orig)
 
@@ -524,6 +528,232 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
                 self.assertLess(_time.monotonic() - t0, 2.0)
         finally:
             compat.reset_tushare_circuit_breaker()
+
+    def test_tushare_hourly_rate_limit_trips_circuit_breaker_and_skips_61s_sleeps(self):
+        import time as _time
+        import types
+        from ia_desktop.core import compat
+
+        compat.reset_tushare_circuit_breaker()
+        compat.patch_tushare_no_token_sleep_bypass()
+
+        class _HourlyLimitedClient:
+            def __init__(self):
+                self.calls = 0
+
+            def query(self, api_name, fields="", **kwargs):
+                self.calls += 1
+                raise Exception("抱歉，您访问接口(index_daily)频率超限(1次/小时)，具体频次详情：https://tushare.pro/document/1?doc_id=108。")
+
+        fake_client = _HourlyLimitedClient()
+        fake_ts = types.ModuleType("tushare")
+        setattr(fake_ts, "pro_api", lambda token="": fake_client)
+        compat.apply_tushare_compat(fake_ts)
+
+        try:
+            pro = fake_ts.pro_api("free-tier-token")
+            with self.assertRaises(Exception):
+                pro.query("index_daily", ts_code="399001.SZ")
+            self.assertEqual(fake_client.calls, 1)
+            self.assertTrue(compat._TUSHARE_INDEX_DAILY_DISABLED)
+
+            # Subsequent index_daily calls fail fast without touching Tushare
+            with self.assertRaises(RuntimeError):
+                pro.query("index_daily", ts_code="399006.SZ")
+            self.assertEqual(fake_client.calls, 1)
+
+            # And _index_daily 61s sleep is skipped immediately
+            ns: dict[str, object] = {"time": _time}
+            exec(compile("def _index_daily():\n    time.sleep(61.0)\n", "/tmp/scripts/china_market_collector.py", "exec"), ns)
+            with mock.patch.object(compat, "_has_tushare_credentials", return_value=True):
+                t0 = _time.monotonic()
+                ns["_index_daily"]()  # type: ignore[operator]
+                self.assertLess(_time.monotonic() - t0, 2.0)
+        finally:
+            compat.reset_tushare_circuit_breaker()
+
+    def test_clearing_tushare_token_persists_empty_and_blocks_tk_csv_resurrection(self):
+        import types
+        from ia_desktop.core import compat
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            orig_base, orig_root, orig_user, orig_cfg = (
+                core_config.BASE_DIR,
+                core_config.ROOT_DIR,
+                core_config.USER_DATA_DIR,
+                core_config.CONFIG_FILE,
+            )
+            saved_tok = os.environ.get("TUSHARE_TOKEN")
+            compat.reset_tushare_circuit_breaker()
+            try:
+                core_config.BASE_DIR = root / "base"
+                core_config.ROOT_DIR = root / "base"
+                core_config.USER_DATA_DIR = root / "user"
+                core_config.CONFIG_FILE = core_config.USER_DATA_DIR / "data_sources_config.json"
+
+                core_config.save_data_source_config({"TUSHARE_TOKEN": "tok-old-123"})
+                self.assertEqual(core_config.load_data_source_config()["TUSHARE_TOKEN"], "tok-old-123")
+                self.assertEqual(os.environ.get("TUSHARE_TOKEN"), "tok-old-123")
+
+                # Clear TUSHARE_TOKEN and save
+                saved = core_config.save_data_source_config({"TUSHARE_TOKEN": ""})
+                self.assertEqual(saved["TUSHARE_TOKEN"], "")
+                self.assertNotIn("TUSHARE_TOKEN", os.environ)
+                self.assertEqual(core_config.load_data_source_config()["TUSHARE_TOKEN"], "")
+                self.assertNotIn("TUSHARE_TOKEN", core_storage.parse_env_file(core_config.USER_DATA_DIR / ".env"))
+                self.assertTrue(compat._tushare_explicitly_cleared())
+
+                # Even if a stale ~/tk.csv exists, explicitly cleared TUSHARE_TOKEN must NOT resurrect it
+                fake_home = root / "home"
+                fake_home.mkdir()
+                (fake_home / "tk.csv").write_text("stale-tk-token", encoding="utf-8")
+                with mock.patch.object(Path, "home", return_value=fake_home):
+                    self.assertFalse(compat._has_tushare_credentials())
+
+                orig_called = []
+                fake_ts = types.ModuleType("tushare")
+                setattr(fake_ts, "pro_api", lambda token="": orig_called.append(token))
+                compat.apply_tushare_compat(fake_ts)
+                pro = fake_ts.pro_api("")
+                self.assertEqual(orig_called, [])
+                with self.assertRaises(RuntimeError):
+                    pro.index_daily(ts_code="000001.SH")
+            finally:
+                compat.reset_tushare_circuit_breaker()
+                core_config.BASE_DIR, core_config.ROOT_DIR, core_config.USER_DATA_DIR, core_config.CONFIG_FILE = (
+                    orig_base,
+                    orig_root,
+                    orig_user,
+                    orig_cfg,
+                )
+                if saved_tok is None:
+                    os.environ.pop("TUSHARE_TOKEN", None)
+                else:
+                    os.environ["TUSHARE_TOKEN"] = saved_tok
+
+    def test_cn_index_fallback_ths_ifind_tencent_parsers_and_em_failover(self):
+        import pandas as pd
+        from ia_desktop.sources import cn_index_fallback as cif
+
+        # 1. Symbol mapping
+        self.assertEqual(cif.normalize_cn_symbol("000001.SH"), "sh000001")
+        self.assertEqual(cif.to_ths_index_code("sh000001"), "1A0001")
+        self.assertEqual(cif.to_ths_index_code("sz399001"), "399001")
+        self.assertEqual(cif.to_ths_index_code("sh000300"), "1B0300")
+        self.assertEqual(cif.to_ifind_code("sh000001"), "000001.SH")
+        self.assertEqual(cif.to_ifind_code("sz399006"), "399006.SZ")
+
+        # 2. 同花顺公开行情 JSONP parser (amount in CNY yuan)
+        ths_jsonp = (
+            'quotebridge_v4_line_zs_1A0001_01_2026({"data":'
+            '"20261209,3610.0,3655.0,3605.0,3640.5,51000000000,780000000000.00,1.1,,,0;'
+            '20261210,3641.0,3660.0,3635.0,3652.71,56000000000,851880000000.00,1.2,,,0"})'
+        )
+        ths_rows = cif.parse_ths_jsonp_rows(ths_jsonp)
+        self.assertEqual(len(ths_rows), 2)
+        self.assertEqual(ths_rows[-1]["date"], "2026-12-10")
+        self.assertAlmostEqual(ths_rows[-1]["close"], 3652.71)
+        self.assertAlmostEqual(ths_rows[-1]["amount"], 851880000000.0)  # 8518.8 亿元 = 8.5188e11 元
+
+        # 3. 同花顺 iFinD HTTP API parser (column-major, amount in CNY yuan)
+        ifind_payload = {
+            "errorcode": 0,
+            "errmsg": "",
+            "tables": [{
+                "thscode": "000001.SH",
+                "time": ["2026-12-09", "2026-12-10"],
+                "table": {
+                    "open": [3610.0, 3641.0],
+                    "high": [3655.0, 3660.0],
+                    "low": [3605.0, 3635.0],
+                    "close": [3640.5, 3652.71],
+                    "volume": [51000000000.0, 56000000000.0],
+                    "amount": [780000000000.0, 851880000000.0],
+                },
+            }],
+        }
+        ifind_rows = cif.parse_ifind_history_response(ifind_payload)
+        self.assertEqual(len(ifind_rows), 2)
+        self.assertAlmostEqual(ifind_rows[-1]["amount"], 851880000000.0)
+        self.assertEqual(cif.parse_ifind_history_response({"errorcode": -4001, "tables": []}), [])
+
+        # 4. 腾讯证券 JSONP parser (amount in 万元 -> ×10000 -> 元)
+        tx_jsonp = (
+            'kline_dayqfq={"code":0,"data":{"sz399001":{"day":['
+            '["2026-12-10","11200.0","11250.5","11300.0","11150.0","600000000",{},"1.5","92000000.0"]'
+            ']}}}'
+        )
+        tx_rows = cif.parse_tencent_kline_payload(tx_jsonp, "sz399001")
+        self.assertEqual(len(tx_rows), 1)
+        self.assertEqual(tx_rows[0]["date"], "2026-12-10")
+        self.assertAlmostEqual(tx_rows[0]["close"], 11250.5)
+        self.assertAlmostEqual(tx_rows[0]["amount"], 920000000000.0)  # 9200亿元 in 元
+        self.assertAlmostEqual(tx_rows[0]["volume"], 60000000000.0)   # 手 -> 股
+
+        # 5. Router failover: EM push2 throttle trips circuit breaker once, switches to THS, and caches repeat queries
+        cif.reset_cn_index_fallback_state()
+        em_calls: list[str] = []
+        ths_calls: list[str] = []
+
+        def _broken_em(symbol=""):
+            em_calls.append(symbol)
+            raise ConnectionError("东方财富 push2 行情服务器断开了连接，当前 IP 被临时限流")
+
+        def _mock_ths(symbol, **kw):
+            ths_calls.append(symbol)
+            return pd.DataFrame([{
+                "date": "2026-12-10",
+                "open": 3641.0,
+                "close": 3652.71,
+                "high": 3660.0,
+                "low": 3635.0,
+                "volume": 56000000000.0,
+                "amount": 851880000000.0,
+            }])
+
+        try:
+            with mock.patch.object(cif, "fetch_from_ths_public", side_effect=_mock_ths):
+                df1 = cif.fetch_cn_index_daily("sh000001", em_fn=_broken_em, cfg={"CN_INDEX_SOURCE_ORDER": "em,ths,tx"})
+                self.assertEqual(len(df1), 1)
+                self.assertEqual(em_calls, ["sh000001"])
+                self.assertEqual(ths_calls, ["sh000001"])
+
+                # Repeat call for sh000001 (e.g. fetch_turnover) hits cache with 0 extra network calls
+                df1_again = cif.fetch_cn_index_daily("sh000001", em_fn=_broken_em, cfg={"CN_INDEX_SOURCE_ORDER": "em,ths,tx"})
+                self.assertEqual(len(df1_again), 1)
+                self.assertEqual(ths_calls, ["sh000001"])
+
+                # Next symbol sz399001 skips circuit-broken EM directly and goes straight to THS
+                df2 = cif.fetch_cn_index_daily("sz399001", em_fn=_broken_em, cfg={"CN_INDEX_SOURCE_ORDER": "em,ths,tx"})
+                self.assertEqual(len(df2), 1)
+                self.assertEqual(em_calls, ["sh000001"])  # EM was NOT hammered again!
+                self.assertEqual(ths_calls, ["sh000001", "sz399001"])
+        finally:
+            cif.reset_cn_index_fallback_state()
+
+    def test_sources_page_token_clearing_and_ths_endpoints_exposed(self):
+        from ia_desktop.sources import endpoints
+
+        self.assertGreaterEqual(len(endpoints.ENDPOINT_CATALOG), 50)
+        for key in (
+            "CN_INDEX_SOURCE_ORDER",
+            "EP_THS_PUBLIC_LINE_BASE",
+            "EP_THS_IFIND_BASE",
+            "THS_IFIND_REFRESH_TOKEN",
+            "THS_IFIND_ACCESS_TOKEN",
+            "EP_TENCENT_CN_KLINE",
+        ):
+            self.assertIn(key, endpoints.ENDPOINT_BY_ID)
+        for clear_key in ("TUSHARE_TOKEN", "THS_IFIND_REFRESH_TOKEN", "THS_IFIND_ACCESS_TOKEN"):
+            self.assertIn(clear_key, core_config._CLEARABLE_KEYS)
+
+        src = (ROOT / "ia_desktop/ui/pages/sources_page.py").read_text(encoding="utf-8")
+        self.assertIn("def _commit_pending_edits", src)
+        self.assertIn("def _clear_selected_endpoint", src)
+        self.assertIn("setClearButtonEnabled(True)", src)
+        self.assertIn("le.textChanged.connect", src)
+        self.assertNotIn('cfg.get(k) or os.environ.get(k, "")', src)
 
     def test_release_workflow_collects_py_mini_racer_for_legu_valuation(self):
         wf = (ROOT / ".github/workflows/release-exe.yml").read_text(encoding="utf-8")
