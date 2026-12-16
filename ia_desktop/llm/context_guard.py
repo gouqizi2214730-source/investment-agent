@@ -948,14 +948,144 @@ def strip_unsupported_from_kwargs(kwargs: dict[str, Any], bad_params: set[str]) 
     return removed
 
 
-class _PrefetchedStream:
-    """Replay already-peeked leading SSE events, then delegate seamlessly to the underlying stream."""
+_LOCAL_PROVIDERS: frozenset[str] = frozenset({"lmstudio", "ollama", "vllm", "local_openai"})
+_VALID_REASONING_EFFORTS: frozenset[str] = frozenset({"off", "none", "low", "medium", "high", "on"})
+_REASONING_EXHAUSTED_KEYS: set[tuple[str, str]] = set()
+_TIGHT_LOCAL_MAX_TOKENS: int = 4096
 
-    def __init__(self, buffered: list[Any], remainder: Any, raw: Any) -> None:
+
+def reset_reasoning_guard_state() -> None:
+    """Clear in-process reasoning-exhaustion markers (intended for tests)."""
+    _REASONING_EXHAUSTED_KEYS.clear()
+
+
+def _configured_reasoning_effort() -> str:
+    raw = str(os.environ.get("MODEL_REASONING_EFFORT") or "").strip().lower()
+    if raw in ("", "auto", "default"):
+        return ""
+    return raw if raw in _VALID_REASONING_EFFORTS else ""
+
+
+def _resolve_call_base_url(call_args: tuple[Any, ...]) -> str:
+    if call_args:
+        client = getattr(call_args[0], "_client", None)
+        bu = getattr(client, "base_url", None)
+        if bu:
+            return str(bu).strip()
+    return str(os.environ.get("MODEL_BASE_URL") or "").strip()
+
+
+def _is_local_openai_target(base_url: str) -> bool:
+    prov = str(os.environ.get("MODEL_PROVIDER") or "").strip().lower()
+    if prov in _LOCAL_PROVIDERS:
+        return True
+    if not base_url:
+        return False
+    try:
+        from ia_desktop.net.proxy import is_local_url
+
+        return bool(is_local_url(base_url))
+    except Exception:
+        return False
+
+
+def _get_reasoning_effort(kwargs: dict[str, Any]) -> str:
+    extra = kwargs.get("extra_body")
+    if isinstance(extra, dict) and extra.get("reasoning_effort"):
+        return str(extra["reasoning_effort"]).strip().lower()
+    if kwargs.get("reasoning_effort"):
+        return str(kwargs["reasoning_effort"]).strip().lower()
+    return ""
+
+
+def _set_reasoning_effort(kwargs: dict[str, Any], value: str) -> bool:
+    """Set ``reasoning_effort`` in ``extra_body`` (or top-level if already present); return True if changed."""
+    cur = _get_reasoning_effort(kwargs)
+    if cur == value:
+        return False
+    if "reasoning_effort" in kwargs and not (isinstance(kwargs.get("extra_body"), dict) and "reasoning_effort" in kwargs["extra_body"]):
+        kwargs["reasoning_effort"] = value
+        return True
+    extra = dict(kwargs["extra_body"]) if isinstance(kwargs.get("extra_body"), dict) else {}
+    extra["reasoning_effort"] = value
+    kwargs["extra_body"] = extra
+    return True
+
+
+def _event_output_flags(ev: Any) -> tuple[bool, bool, str | None]:
+    """Return ``(has_nonempty_content, has_reasoning, finish_reason)`` for a dict or SDK chunk."""
+    choices = ev.get("choices") if isinstance(ev, dict) else getattr(ev, "choices", None)
+    if not choices or not isinstance(choices, (list, tuple)):
+        return False, False, None
+    c0 = choices[0]
+    if isinstance(c0, dict):
+        finish = str(c0["finish_reason"]) if c0.get("finish_reason") else None
+        delta = c0.get("delta") or c0.get("message") or {}
+        if not isinstance(delta, dict):
+            return False, False, finish
+        content = delta.get("content")
+        reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+        return bool(content and str(content).strip()), bool(reasoning), finish
+    raw_finish = getattr(c0, "finish_reason", None)
+    finish = str(raw_finish) if raw_finish else None
+    delta = getattr(c0, "delta", None) or getattr(c0, "message", None)
+    if delta is None:
+        return False, False, finish
+    content = getattr(delta, "content", None)
+    reasoning = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+    if not reasoning:
+        extra = getattr(delta, "model_extra", None)
+        if isinstance(extra, dict):
+            reasoning = extra.get("reasoning_content") or extra.get("reasoning")
+    return bool(content and str(content).strip()), bool(reasoning), finish
+
+
+class _PrefetchedStream:
+    """Replay already-peeked leading SSE events and detect reasoning-only exhausted streams on EOF."""
+
+    def __init__(
+        self,
+        buffered: list[Any],
+        remainder: Any,
+        raw: Any,
+        *,
+        on_reasoning_exhausted: Callable[[str | None], None] | None = None,
+    ) -> None:
         self._buffered = buffered
         self._idx = 0
         self._iter = remainder
         self._raw = raw
+        self._on_reasoning_exhausted = on_reasoning_exhausted
+        self._saw_content = False
+        self._saw_reasoning = False
+        self._finish_reason: str | None = None
+        self._reported = False
+        for ev in buffered:
+            self._observe(ev)
+
+    def _observe(self, ev: Any) -> None:
+        has_content, has_reasoning, finish = _event_output_flags(ev)
+        if has_content:
+            self._saw_content = True
+        if has_reasoning:
+            self._saw_reasoning = True
+        if finish:
+            self._finish_reason = finish
+
+    def _finalize(self) -> None:
+        if self._reported:
+            return
+        self._reported = True
+        if (
+            self._on_reasoning_exhausted is not None
+            and self._saw_reasoning
+            and not self._saw_content
+            and self._finish_reason not in ("content_filter", "tool_calls")
+        ):
+            try:
+                self._on_reasoning_exhausted(self._finish_reason)
+            except Exception:
+                pass
 
     def __iter__(self) -> "_PrefetchedStream":
         return self
@@ -965,7 +1095,13 @@ class _PrefetchedStream:
             item = self._buffered[self._idx]
             self._idx += 1
             return item
-        return next(self._iter)
+        try:
+            item = next(self._iter)
+        except StopIteration:
+            self._finalize()
+            raise
+        self._observe(item)
+        return item
 
     def close(self) -> None:
         close_fn = getattr(self._raw, "close", None)
@@ -1004,30 +1140,16 @@ def _event_error_message(ev: Any) -> str | None:
 
 
 def _event_has_output(ev: Any) -> bool:
-    choices = ev.get("choices") if isinstance(ev, dict) else getattr(ev, "choices", None)
-    if not choices or not isinstance(choices, (list, tuple)):
-        return False
-    c0 = choices[0]
-    if isinstance(c0, dict):
-        if c0.get("finish_reason"):
-            return True
-        delta = c0.get("delta") or c0.get("message") or {}
-        if isinstance(delta, dict):
-            return bool(delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning"))
-        return False
-    if getattr(c0, "finish_reason", None):
-        return True
-    delta = getattr(c0, "delta", None) or getattr(c0, "message", None)
-    if delta is None:
-        return False
-    return bool(
-        getattr(delta, "content", None)
-        or getattr(delta, "reasoning_content", None)
-        or getattr(delta, "reasoning", None)
-    )
+    has_content, has_reasoning, finish = _event_output_flags(ev)
+    return has_content or has_reasoning or bool(finish)
 
 
-def _prime_stream(res: Any, max_peek: int = 6) -> Any:
+def _prime_stream(
+    res: Any,
+    max_peek: int = 6,
+    *,
+    on_reasoning_exhausted: Callable[[str | None], None] | None = None,
+) -> Any:
     """Peek leading SSE frames so HTTP 200 SSE-embedded ``APIError`` triggers retry before returning."""
     it = iter(res)
     buffered: list[Any] = []
@@ -1037,16 +1159,14 @@ def _prime_stream(res: Any, max_peek: int = 6) -> Any:
                 ev = next(it)
             except StopIteration:
                 _close_quietly(res)
-                return _PrefetchedStream(buffered, iter(()), res)
+                return _PrefetchedStream(buffered, iter(()), res, on_reasoning_exhausted=on_reasoning_exhausted)
             err_msg = _event_error_message(ev)
-            if err_msg and not buffered:
-                raise RuntimeError(err_msg)
-            if err_msg and not any(_event_has_output(x) for x in buffered):
+            if err_msg:
                 raise RuntimeError(err_msg)
             buffered.append(ev)
             if _event_has_output(ev):
                 break
-        return _PrefetchedStream(buffered, it, res)
+        return _PrefetchedStream(buffered, it, res, on_reasoning_exhausted=on_reasoning_exhausted)
     except BaseException:
         _close_quietly(res)
         raise
@@ -1068,9 +1188,34 @@ def run_openai_create_with_guard(
     if isinstance(kwargs.get("extra_body"), dict):
         kwargs["extra_body"] = dict(kwargs["extra_body"])
 
+    base_url = _resolve_call_base_url(call_args)
+    is_local = _is_local_openai_target(base_url)
+    model_key = (base_url.rstrip("/").lower(), str(kwargs.get("model") or "").strip())
+    configured_effort = _configured_reasoning_effort()
+    if configured_effort:
+        prev_eff = _get_reasoning_effort(kwargs)
+        if _set_reasoning_effort(kwargs, configured_effort):
+            log_fn(f"  ℹ️ [llm-context-guard] 已按设置将 reasoning_effort 设为 {configured_effort}" + (f" (原 {prev_eff})" if prev_eff else ""))
+    elif model_key in _REASONING_EXHAUSTED_KEYS and _get_reasoning_effort(kwargs) not in ("off", "none", "on"):
+        if _set_reasoning_effort(kwargs, "off"):
+            log_fn("  ℹ️ [llm-context-guard] 上次调用思考链耗尽正文预算，本次自动切换 reasoning_effort=off")
+
     dropped_all: list[str] = []
     compact_attempt = 0
+    reasoning_stripped = False
     last_exc: Exception | None = None
+
+    def _mark_reasoning_exhausted(finish_reason: str | None) -> None:
+        if configured_effort in ("on", "medium", "high") or reasoning_stripped:
+            return
+        if _get_reasoning_effort(kwargs) in ("off", "none"):
+            return
+        _REASONING_EXHAUSTED_KEYS.add(model_key)
+        fr = finish_reason or "unknown"
+        log_fn(
+            f"  ⚠️ [llm-context-guard] 检测到思考链耗尽全部输出预算（正文为空，finish_reason={fr}），"
+            "后续重试将自动切换 reasoning_effort=off（亦可在模型设置中手动设为关闭思考）"
+        )
 
     for _attempt in range(max_retries + 6):
         from_stream = False
@@ -1083,7 +1228,7 @@ def run_openai_create_with_guard(
                 and hasattr(res, "__iter__")
             ):
                 from_stream = True
-                return _prime_stream(res)
+                return _prime_stream(res, on_reasoning_exhausted=_mark_reasoning_exhausted)
             return res
         except Exception as exc:
             last_exc = exc
@@ -1099,6 +1244,8 @@ def run_openai_create_with_guard(
                 bad_params = detect_unsupported_params(err_text, status, allow_ok_status=from_stream)
                 removed = strip_unsupported_from_kwargs(kwargs, bad_params) if bad_params else []
                 if removed:
+                    if any("reasoning_effort" in r for r in removed):
+                        reasoning_stripped = True
                     log_fn(f"  [llm-context-guard] 后端不支持参数 {', '.join(removed)}，已自动剔除并重试")
                     continue
                 raise
@@ -1128,6 +1275,24 @@ def run_openai_create_with_guard(
             if clamped_max is not None and (cur_max is None or clamped_max < cur_max):
                 kwargs["max_tokens"] = clamped_max
                 max_changed = True
+
+            # On local endpoints compacted into a tight output budget (<=4096), some GGUF models
+            # (e.g. Qwen/Hermes in LM Studio) silently map unsupported 'low' -> 'on' and burn
+            # the entire budget in reasoning_content. Switch 'low' -> 'off' proactively in auto mode.
+            eff_max = kwargs.get("max_tokens")
+            if (
+                is_local
+                and not configured_effort
+                and not reasoning_stripped
+                and isinstance(eff_max, int)
+                and eff_max <= _TIGHT_LOCAL_MAX_TOKENS
+                and _get_reasoning_effort(kwargs) == "low"
+            ):
+                if _set_reasoning_effort(kwargs, "off"):
+                    log_fn(
+                        f"  ℹ️ [llm-context-guard] 本地模型紧凑窗口 (max_tokens={eff_max})，"
+                        "已自动将 reasoning_effort 从 low 切换为 off 以免思考链耗尽正文预算"
+                    )
 
             comp = compact_messages_to_budget(messages, target_chars) if target_chars < before_chars else CompactionResult(
                 messages=messages, changed=False, tier=0, before_chars=before_chars, after_chars=before_chars

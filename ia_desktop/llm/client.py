@@ -16,6 +16,7 @@ from ia_desktop.llm.context_guard import (
     compact_messages_to_budget,
     compute_prompt_budget,
     count_messages_chars,
+    detect_unsupported_params,
     extract_error_text_and_status,
     format_unrecoverable_message,
     is_weekly_report_prompt,
@@ -174,12 +175,15 @@ def chat_completion(
         "Content-Type": "application/json",
     }
     while True:
-        payload = {
+        payload: dict[str, Any] = {
             "model": model,
             "messages": cur_messages,
             "temperature": temperature,
             "max_tokens": cur_max,
         }
+        effort = str(cfg.get("reasoning_effort") or "").strip()
+        if effort:
+            payload["reasoning_effort"] = effort
         resp = _http_request("POST", url, headers=headers, json_body=payload, timeout=timeout)
         if resp.status_code in (400, 413, 422):
             body_txt = getattr(resp, "text", "") or ""
@@ -309,6 +313,7 @@ def stream_chat_completion(
 
     cur_messages: list[dict[str, Any]] = [dict(m) for m in messages]
     cur_max = max_tokens
+    cur_effort = str(cfg.get("reasoning_effort") or "").strip()
     dropped_all: list[str] = []
     compact_attempt = 0
     pending_note: str | None = None
@@ -332,6 +337,8 @@ def stream_chat_completion(
     stream_err: Exception | None = None
     while True:
         stream_err = None
+        if not chunks:
+            reasoning.clear()
         try:
             if api_style == "anthropic":
                 url = base_url if base_url.endswith("/messages") else f"{base_url}/v1/messages"
@@ -357,17 +364,20 @@ def stream_chat_completion(
                                 reasoning.append(delta_obj["thinking"])
             else:
                 url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+                stream_payload: dict[str, Any] = {
+                    "model": model,
+                    "messages": cur_messages,
+                    "temperature": temperature,
+                    "max_tokens": cur_max,
+                    "stream": True,
+                }
+                if cur_effort:
+                    stream_payload["reasoning_effort"] = cur_effort
                 with _http_stream(
                     "POST",
                     url,
                     headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                    json_body={
-                        "model": model,
-                        "messages": cur_messages,
-                        "temperature": temperature,
-                        "max_tokens": cur_max,
-                        "stream": True,
-                    },
+                    json_body=stream_payload,
                     timeout=timeout,
                 ) as resp:
                     raise_for_status_with_detail(resp)
@@ -415,6 +425,9 @@ def stream_chat_completion(
                 out_cap = parse_max_output_limit(err_text, status, allow_ok_status=True)
                 if out_cap is not None and out_cap < cur_max:
                     cur_max = out_cap
+                    continue
+                if cur_effort and "reasoning_effort" in detect_unsupported_params(err_text, status, allow_ok_status=True):
+                    cur_effort = ""
                     continue
             stream_err = exc
             break

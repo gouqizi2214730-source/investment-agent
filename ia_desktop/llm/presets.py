@@ -18,6 +18,17 @@ def _u(scheme: str, rest: str) -> str:
     return f"{scheme}://{rest}"
 
 
+VALID_REASONING_EFFORTS: tuple[str, ...] = ("", "auto", "off", "none", "low", "medium", "high", "on")
+
+
+def normalize_reasoning_effort(raw: Any) -> str:
+    """Normalize reasoning effort preference (``""`` means auto/default)."""
+    val = str(raw or "").strip().lower()
+    if val in ("", "auto", "default"):
+        return ""
+    return val if val in VALID_REASONING_EFFORTS else ""
+
+
 @dataclass(frozen=True)
 class ProviderPreset:
     key: str
@@ -210,6 +221,7 @@ def save_llm_config(config: dict[str, Any]) -> Path:
         "api_key": str(config.get("api_key") or "").strip(),
         "model": str(config.get("model") or "").strip(),
         "api_style": str(config.get("api_style") or "").strip() or PROVIDER_PRESETS.get(prov, PROVIDER_PRESETS["custom"]).api_style,
+        "reasoning_effort": normalize_reasoning_effort(config.get("reasoning_effort")),
     }
     atomic_write_json(path, payload)
     try:
@@ -226,6 +238,7 @@ def resolve_llm_config(
     base_url: str | None = None,
     api_key: str | None = None,
     model: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     saved = load_llm_config()
     raw_provider = (
@@ -260,6 +273,12 @@ def resolve_llm_config(
         or ""
     ).strip()
 
+    resolved_reasoning = (
+        normalize_reasoning_effort(reasoning_effort)
+        if reasoning_effort is not None
+        else normalize_reasoning_effort(os.environ.get("MODEL_REASONING_EFFORT") or saved.get("reasoning_effort") or "")
+    )
+
     local = preset.is_local or is_local_url(resolved_base_url)
     if local and not resolved_key:
         resolved_key = "local"
@@ -283,6 +302,7 @@ def resolve_llm_config(
         "api_key": resolved_key,
         "model": resolved_model,
         "api_style": api_style,
+        "reasoning_effort": resolved_reasoning,
         "is_local": local,
         "complete": len(missing) == 0,
         "missing": missing,
@@ -295,12 +315,14 @@ def ensure_resolved(config: dict[str, Any] | None = None) -> dict[str, Any]:
     if "complete" in config and "is_local" in config and "api_style" in config:
         cfg = dict(config)
         cfg["base_url"] = normalize_base_url(cfg.get("base_url"))
+        cfg["reasoning_effort"] = normalize_reasoning_effort(cfg.get("reasoning_effort"))
         return cfg
     return resolve_llm_config(
         provider=config.get("provider"),
         base_url=config.get("base_url"),
         api_key=config.get("api_key"),
         model=config.get("model"),
+        reasoning_effort=config.get("reasoning_effort"),
     )
 
 

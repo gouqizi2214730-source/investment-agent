@@ -45,9 +45,34 @@ DEFAULT_SOURCE_CONFIG: dict[str, Any] = {
 # 允许用户显式清空的配置项 (默认值为空串的代理 / 密钥 / 自定义端点)
 _CLEARABLE_KEYS: frozenset[str] = frozenset(k for k, v in DEFAULT_SOURCE_CONFIG.items() if v == "")
 _PROXY_KEYS: tuple[str, ...] = ("GLOBAL_PROXY", "YF_PROXY", "YAHOO_PROXY")
-_LLM_ENV_KEYS: tuple[str, ...] = ("MODEL_PROVIDER", "MODEL_BASE_URL", "MODEL_NAME", "MODEL_API_KEY")
+_LLM_ENV_KEYS: tuple[str, ...] = ("MODEL_PROVIDER", "MODEL_BASE_URL", "MODEL_NAME", "MODEL_API_KEY", "MODEL_REASONING_EFFORT")
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_KNOWN_DATA_SOURCE_HOSTS: frozenset[str] = frozenset(
+    h
+    for k, v in DEFAULT_SOURCE_CONFIG.items()
+    if k not in _PROXY_KEYS
+    and isinstance(v, str)
+    and v.lower().startswith(("http://", "https://"))
+    for h in ((urllib.parse.urlsplit(v).hostname or "").strip().lower(),)
+    if h and h not in _LOOPBACK_HOSTS
+)
 
 _ON_CONFIG_SAVED_HOOKS: list[Callable[[], None]] = []
+
+
+def is_misconfigured_proxy_url(raw: Any) -> bool:
+    """Return True when a proxy field holds a known public data-source host (e.g. ``query1.finance.yahoo.com``)."""
+    val = str(raw or "").strip()
+    if not val:
+        return False
+    probe = val if "://" in val else f"http://{val}"
+    try:
+        parsed = urllib.parse.urlsplit(probe)
+        host = (parsed.hostname or "").strip().lower()
+        port = parsed.port
+    except ValueError:
+        return False
+    return bool(host and host in _KNOWN_DATA_SOURCE_HOSTS and port in (None, 80, 443))
 
 
 def register_config_saved_hook(hook: Callable[[], None]) -> None:
@@ -110,6 +135,11 @@ def load_data_source_config() -> dict[str, Any]:
     for removed_key in ("EP_THS_IFIND_BASE", "THS_IFIND_REFRESH_TOKEN", "THS_IFIND_ACCESS_TOKEN"):
         cfg.pop(removed_key, None)
         os.environ.pop(removed_key, None)
+    for pk in _PROXY_KEYS:
+        if is_misconfigured_proxy_url(cfg.get(pk)) or is_misconfigured_proxy_url(os.environ.get(pk)):
+            if is_misconfigured_proxy_url(cfg.get(pk)):
+                cfg[pk] = ""
+            explicitly_cleared.add(pk)
 
     raw_order = str(cfg.get("CN_INDEX_SOURCE_ORDER", "")).strip()
     order_parts = [p.strip().lower() for p in raw_order.replace(";", ",").split(",") if p.strip()]
@@ -151,6 +181,9 @@ def save_data_source_config(new_cfg: dict[str, Any]) -> dict[str, Any]:
             cfg[k] = v
     if ("YAHOO_PROXY" in new_cfg or "GLOBAL_PROXY" in new_cfg) and "YF_PROXY" not in new_cfg:
         cfg["YF_PROXY"] = ""
+    for pk in _PROXY_KEYS:
+        if is_misconfigured_proxy_url(cfg.get(pk)):
+            cfg[pk] = ""
     cfg["YF_PROXY"] = _derive_yf_proxy(cfg)
     if cfg.get("CUSTOM_SOURCE_URL"):
         cfg["CUSTOM_DATA_ENDPOINT"] = cfg["CUSTOM_SOURCE_URL"]
@@ -187,6 +220,7 @@ def sync_llm_env_vars(cfg: dict[str, Any]) -> None:
         "MODEL_BASE_URL": str(cfg.get("base_url") or "").strip(),
         "MODEL_NAME": str(cfg.get("model") or "").strip(),
         "MODEL_API_KEY": str(cfg.get("api_key") or "").strip(),
+        "MODEL_REASONING_EFFORT": str(cfg.get("reasoning_effort") or "").strip(),
     }
     for k, v in mapping.items():
         if v:

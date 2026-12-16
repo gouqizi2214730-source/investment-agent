@@ -247,7 +247,7 @@ def run_report_generator(
     root: Path | None = None,
     on_line: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
-    timeout: float = 900.0,
+    timeout: float = 1800.0,
 ) -> tuple[ProcessResult, str]:
     """Run upstream ``scripts/report_generator.py`` with live streaming output and return ``(result, latest_report_path)``."""
     base = root or engine_root_dir()
@@ -328,7 +328,7 @@ def run_weekly_pipeline(
     _log(f"🚀 启动 15 步周报研究管线 ({'并行加速模式' if mode == 'parallel' else '原生串行模式'}) | 引擎目录: {base}")
     if not transport.route_for_host("fred.stlouisfed.org"):
         try:
-            diag = transport.diagnose_network(timeout=6.0)
+            diag = transport.diagnose_network(timeout=12.0)
             _log(f"🌐 网络预检: {diag.get('message', '')[:180]}")
         except Exception as exc:
             _log(f"⚠️ 网络预检异常(继续执行): {exc}")

@@ -987,6 +987,7 @@ def hydrate_saved_env_defaults() -> None:
                 ("MODEL_BASE_URL", "base_url"),
                 ("MODEL_NAME", "model"),
                 ("MODEL_API_KEY", "api_key"),
+                ("MODEL_REASONING_EFFORT", "reasoning_effort"),
             ):
                 val = str(saved_llm.get(cfg_k) or "").strip()
                 if val and not os.environ.get(env_k):

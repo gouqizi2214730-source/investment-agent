@@ -13,7 +13,12 @@ from datetime import datetime
 from typing import Any
 
 from ia_desktop.core.compat import create_ssl_contexts
-from ia_desktop.core.config import fred_csv_url, load_data_source_config, register_config_saved_hook
+from ia_desktop.core.config import (
+    fred_csv_url,
+    is_misconfigured_proxy_url,
+    load_data_source_config,
+    register_config_saved_hook,
+)
 from ia_desktop.net.proxy import (
     clear_local_proxy_cache,
     detect_local_proxies,
@@ -96,7 +101,7 @@ def candidate_routes(apply_preferred: bool = True) -> list[tuple[str, dict[str, 
 
     def _add_proxy(base_label: str, raw_url: str, add_loopback_socks_alt: bool = False) -> None:
         p = _normalize_proxy(raw_url)
-        if not p:
+        if not p or is_misconfigured_proxy_url(p):
             return
         parsed = urllib.parse.urlsplit(p)
         scheme = parsed.scheme.lower()
@@ -376,7 +381,7 @@ def active_proxy_for_subprocesses() -> tuple[str | None, bool]:
     return None, False
 
 
-def diagnose_network(timeout: float = 7.0) -> dict[str, Any]:
+def diagnose_network(timeout: float = 12.0) -> dict[str, Any]:
     """Probe all candidate routes concurrently against FRED CSV, remember the best route, and report."""
     global _PREFERRED_ROUTE
     load_data_source_config()

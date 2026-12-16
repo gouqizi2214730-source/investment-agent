@@ -335,6 +335,39 @@ class TestLLMProvidersProxy(unittest.TestCase):
             self.assertGreaterEqual(len(sse_err_seen), 2)
             self.assertLessEqual(sse_err_seen[-1], 2500)
 
+        # Explicit reasoning_effort forwarded on stream, stripped automatically if backend rejects it
+        eff_seen: list[str | None] = []
+
+        class _ReasoningParamServer(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                eff = body.get("reasoning_effort")
+                eff_seen.append(eff)
+                if eff is not None:
+                    err = json.dumps({"error": {"message": "Unsupported parameter: reasoning_effort"}}).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                sse = b'data: {"choices":[{"delta":{"content":"STRIP_OK"}}]}\n\ndata: [DONE]\n\n'
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(sse)))
+                self.end_headers()
+                self.wfile.write(sse)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        with _MiniServer(_ReasoningParamServer) as srv:
+            cfg = {"provider": "custom", "base_url": f"http://127.0.0.1:{srv.port}/v1", "model": "m-plain", "reasoning_effort": "off"}
+            text = lp.stream_chat_completion("hello", config=cfg, max_tokens=64, timeout=5)
+            self.assertEqual(text, "STRIP_OK")
+            self.assertEqual(eff_seen, ["off", None])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

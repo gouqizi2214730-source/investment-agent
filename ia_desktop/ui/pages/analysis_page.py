@@ -505,6 +505,7 @@ class AnalysisPage(QWidget):
                         base_url=ui_cfg.get("base_url") or None,
                         model=ui_cfg.get("model") or None,
                         api_key=ui_cfg.get("api_key") or None,
+                        reasoning_effort=ui_cfg.get("reasoning_effort", "auto"),
                     )
                     if hasattr(llm_providers, "resolve_llm_config")
                     else ui_cfg
@@ -515,6 +516,7 @@ class AnalysisPage(QWidget):
                         system_prompt=sys_prompt,
                         config=cfg,
                         on_chunk=lambda c: self.ctx.signals.chunk_signal.emit(str(c)),
+                        timeout=300,
                     )
                     or ""
                 )

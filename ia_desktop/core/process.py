@@ -68,8 +68,22 @@ def prepare_subprocess_env(
         env["HTTPS_PROXY"] = active_proxy
         env["YF_PROXY"] = active_proxy
         env.pop("IA_BYPASS_SYSTEM_PROXY", None)
-        env.pop("NO_PROXY", None)
-        env.pop("no_proxy", None)
+        no_proxy_hosts = ["127.0.0.1", "localhost", "::1"]
+        model_url = str(env.get("MODEL_BASE_URL") or "").strip()
+        if model_url:
+            try:
+                import urllib.parse
+                from ia_desktop.net.proxy import is_local_url
+
+                if is_local_url(model_url):
+                    mh = (urllib.parse.urlsplit(model_url).hostname or "").strip().lower()
+                    if mh and mh not in no_proxy_hosts:
+                        no_proxy_hosts.append(mh)
+            except Exception:
+                pass
+        no_proxy_val = ",".join(no_proxy_hosts)
+        env["NO_PROXY"] = no_proxy_val
+        env["no_proxy"] = no_proxy_val
     elif bypass_sys_proxy:
         for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
             env.pop(k, None)

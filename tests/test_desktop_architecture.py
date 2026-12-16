@@ -1253,6 +1253,119 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
         finally:
             cif.reset_cn_index_fallback_state()
 
+        # 9. Reasoning effort adaptation: env override, local tight-window low->off, and stream exhaustion retry
+        from ia_desktop.llm import presets as llm_presets
+        self.assertEqual(llm_presets.normalize_reasoning_effort("auto"), "")
+        self.assertEqual(llm_presets.normalize_reasoning_effort("OFF"), "off")
+        self.assertEqual(llm_presets.normalize_reasoning_effort("bogus"), "")
+
+        cg.reset_reasoning_guard_state()
+        try:
+            # 9a. Proactive low->off when local endpoint compacts into tight output budget (<=4096)
+            local_efforts: list[str] = []
+            local_client_res = types.SimpleNamespace(_client=types.SimpleNamespace(base_url="http://127.0.0.1:1234/v1"))
+
+            def _local_16k_create(_self, **kwargs):
+                local_efforts.append((kwargs.get("extra_body") or {}).get("reasoning_effort", ""))
+                if len(local_efforts) == 1:
+                    raise _FakeSSEApiError("request (35931 tokens) exceeds the available context size (16384 tokens)")
+                return "LOCAL_OK"
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("MODEL_REASONING_EFFORT", None)
+                os.environ.pop("MODEL_PROVIDER", None)
+                os.environ.pop("MODEL_BASE_URL", None)
+                r_loc = cg.run_openai_create_with_guard(
+                    _local_16k_create,
+                    (local_client_res,),
+                    {"model": "qwen-hermes", "messages": orig_msgs, "max_tokens": 32000, "extra_body": {"reasoning_effort": "low"}, "stream": True},
+                    log_fn=lambda _: None,
+                )
+            self.assertEqual(r_loc, "LOCAL_OK")
+            self.assertEqual(local_efforts, ["low", "off"])
+
+            # 9b. Reactive reasoning-only exhausted stream (including trailing usage chunk) switches next call to 'off'
+            seen_efforts: list[str] = []
+
+            class _ReasoningOnlyStream:
+                def __iter__(self):
+                    return iter([
+                        {"choices": [{"delta": {"role": "assistant", "content": "\n"}}]},
+                        {"choices": [{"delta": {"reasoning_content": "thinking..."}}]},
+                        {"choices": [{"delta": {}, "finish_reason": "length"}]},
+                        {"choices": [], "usage": {"completion_tokens": 4096}},
+                    ])
+
+            def _react_create(**kwargs):
+                seen_efforts.append((kwargs.get("extra_body") or {}).get("reasoning_effort", ""))
+                return _ReasoningOnlyStream() if len(seen_efforts) == 1 else "OK2"
+
+            with mock.patch.dict(os.environ, {"MODEL_BASE_URL": "https://api.example.com/v1"}, clear=False):
+                os.environ.pop("MODEL_REASONING_EFFORT", None)
+                os.environ.pop("MODEL_PROVIDER", None)
+                s1 = cg.run_openai_create_with_guard(
+                    _react_create, (), {"model": "m-think", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"reasoning_effort": "low"}, "stream": True}, log_fn=lambda _: None
+                )
+                list(s1)  # drains to EOF -> marks m-think exhausted
+                s2 = cg.run_openai_create_with_guard(
+                    _react_create, (), {"model": "m-think", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"reasoning_effort": "low"}, "stream": True}, log_fn=lambda _: None
+                )
+            self.assertEqual(s2, "OK2")
+            self.assertEqual(seen_efforts, ["low", "off"])
+
+            # 9c. content_filter does NOT trigger reasoning-exhaustion flip
+            cf_efforts: list[str] = []
+            def _cf_create(**kwargs):
+                cf_efforts.append((kwargs.get("extra_body") or {}).get("reasoning_effort", ""))
+                return iter([{"choices": [{"delta": {"reasoning_content": "x"}, "finish_reason": "content_filter"}]}])
+            with mock.patch.dict(os.environ, {"MODEL_BASE_URL": "https://api.example.com/v1"}, clear=False):
+                os.environ.pop("MODEL_REASONING_EFFORT", None)
+                list(cg.run_openai_create_with_guard(_cf_create, (), {"model": "m-cf", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"reasoning_effort": "low"}, "stream": True}, log_fn=lambda _: None))
+                list(cg.run_openai_create_with_guard(_cf_create, (), {"model": "m-cf", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"reasoning_effort": "low"}, "stream": True}, log_fn=lambda _: None))
+            self.assertEqual(cf_efforts, ["low", "low"])
+
+            # 9d. Explicit MODEL_REASONING_EFFORT overrides caller
+            explicit_efforts: list[str] = []
+            with mock.patch.dict(os.environ, {"MODEL_REASONING_EFFORT": "off"}, clear=False):
+                cg.run_openai_create_with_guard(
+                    lambda **kw: explicit_efforts.append((kw.get("extra_body") or {}).get("reasoning_effort", "")) or "OK",
+                    (), {"model": "m-exp", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"reasoning_effort": "low"}}, log_fn=lambda _: None,
+                )
+            self.assertEqual(explicit_efforts, ["off"])
+        finally:
+            cg.reset_reasoning_guard_state()
+
+        # 10. Misconfigured data-source URL in proxy field is auto-cleared; timeouts & NO_PROXY for local LLM
+        from ia_desktop.core import config as core_cfg, process as core_proc
+        from ia_desktop.net import transport as net_transport
+        self.assertTrue(core_cfg.is_misconfigured_proxy_url("https://query1.finance.yahoo.com"))
+        self.assertTrue(core_cfg.is_misconfigured_proxy_url("fred.stlouisfed.org"))
+        self.assertFalse(core_cfg.is_misconfigured_proxy_url("http://127.0.0.1:7890"))
+        self.assertFalse(core_cfg.is_misconfigured_proxy_url("http://proxy.example.com:8080"))
+        self.assertGreaterEqual(inspect.signature(run_report_generator).parameters["timeout"].default, 1800.0)
+        self.assertGreaterEqual(inspect.signature(net_transport.diagnose_network).parameters["timeout"].default, 12.0)
+        with mock.patch.dict(os.environ, {"YF_PROXY": "https://query1.finance.yahoo.com", "YAHOO_PROXY": "https://query1.finance.yahoo.com"}, clear=False), \
+             mock.patch.object(net_transport, "_system_proxies", return_value={}), \
+             mock.patch.object(net_transport, "_detect_local_proxies", return_value=[]):
+            routes = net_transport.candidate_routes(apply_preferred=False)
+            self.assertTrue(all("query1.finance.yahoo.com" not in lbl for lbl, _ in routes), routes)
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            with mock.patch.object(core_cfg, "BASE_DIR", tp), \
+                 mock.patch.object(core_cfg, "USER_DATA_DIR", tp / "u"), \
+                 mock.patch.object(core_cfg, "CONFIG_FILE", tp / "u" / "ds.json"), \
+                 mock.patch.dict(os.environ, {"YAHOO_PROXY": "https://query1.finance.yahoo.com", "YF_PROXY": "https://query1.finance.yahoo.com"}, clear=False):
+                core_storage.atomic_write_json(tp / "u" / "ds.json", {"YAHOO_PROXY": "https://query1.finance.yahoo.com"})
+                loaded = core_cfg.load_data_source_config()
+                self.assertEqual(loaded["YAHOO_PROXY"], "")
+                self.assertEqual(loaded["YF_PROXY"], "")
+                self.assertNotIn("YAHOO_PROXY", os.environ)
+                self.assertNotIn("YF_PROXY", os.environ)
+        with mock.patch("ia_desktop.net.transport.active_proxy_for_subprocesses", return_value=("http://127.0.0.1:7890", False)):
+            env_lan = core_proc.prepare_subprocess_env(base_env={"MODEL_BASE_URL": "http://192.168.1.50:1234/v1"}, domestic_only=False)
+        self.assertIn("127.0.0.1", env_lan.get("NO_PROXY", ""))
+        self.assertIn("192.168.1.50", env_lan.get("NO_PROXY", ""))
+
     def test_release_workflow_collects_py_mini_racer_for_legu_valuation(self):
         wf = (ROOT / ".github/workflows/release-exe.yml").read_text(encoding="utf-8")
         self.assertIn("--collect-all py_mini_racer", wf)
@@ -1295,6 +1408,24 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
                 self.assertEqual(os.environ.get("MODEL_API_KEY"), "sk-test-sync")
                 env_parsed = core_storage.parse_env_file(tmp_path / ".env")
                 self.assertEqual(env_parsed.get("MODEL_NAME"), "deepseek-chat")
+                llm_providers.save_llm_config({
+                    "provider": "lmstudio",
+                    "base_url": "http://127.0.0.1:1234/v1",
+                    "model": "qwen-hermes",
+                    "reasoning_effort": "off",
+                })
+                self.assertEqual(os.environ.get("MODEL_REASONING_EFFORT"), "off")
+                self.assertEqual(core_storage.parse_env_file(tmp_path / ".env").get("MODEL_REASONING_EFFORT"), "off")
+                self.assertEqual(llm_providers.resolve_llm_config()["reasoning_effort"], "off")
+                self.assertEqual(llm_providers.resolve_llm_config(reasoning_effort="auto")["reasoning_effort"], "")
+                llm_providers.save_llm_config({
+                    "provider": "lmstudio",
+                    "base_url": "http://127.0.0.1:1234/v1",
+                    "model": "qwen-hermes",
+                    "reasoning_effort": "auto",
+                })
+                self.assertNotIn("MODEL_REASONING_EFFORT", os.environ)
+                self.assertNotIn("MODEL_REASONING_EFFORT", core_storage.parse_env_file(tmp_path / ".env"))
 
 
 class ArchitectureInvariantsTests(unittest.TestCase):

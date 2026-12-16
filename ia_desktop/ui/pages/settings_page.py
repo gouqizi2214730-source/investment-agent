@@ -37,6 +37,13 @@ PROVIDER_UI_ITEMS: tuple[tuple[str, str, str, str], ...] = (
     ("自定义 OpenAI 兼容", "custom", "http://127.0.0.1:8765/v1", "local-model"),
 )
 
+REASONING_UI_ITEMS: tuple[tuple[str, str], ...] = (
+    ("自动 (推荐：本地小窗口 / 思考耗尽时自动关闭)", "auto"),
+    ("关闭思考 (off，最快直出正文)", "off"),
+    ("低档思考 (low，上游默认)", "low"),
+    ("开启思考 (on，完整思维链)", "on"),
+)
+
 
 class SettingsPage(QWidget):
     """模型 API 与版本更新页面"""
@@ -64,6 +71,9 @@ class SettingsPage(QWidget):
         self.ed_model_name = QLineEdit("qwen2.5:14b")
         self.ed_api_key = QLineEdit()
         self.ed_api_key.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
+        self.cmb_reasoning = QComboBox()
+        for label, key in REASONING_UI_ITEMS:
+            self.cmb_reasoning.addItem(label, key)
         self.cmb_provider.currentIndexChanged.connect(self._on_provider_combo_changed)
         self._load_saved_llm_ui()
 
@@ -71,6 +81,7 @@ class SettingsPage(QWidget):
         fl.addRow("API Base URL", self.ed_base_url)
         fl.addRow("模型名称", self.ed_model_name)
         fl.addRow("API Key (本地可留空)", self.ed_api_key)
+        fl.addRow("思考模式 (Reasoning)", self.cmb_reasoning)
         btn_row = QHBoxLayout()
         b_save_llm = QPushButton("保存模型配置")
         b_save_llm.setObjectName("PrimaryBtn")
@@ -157,6 +168,11 @@ class SettingsPage(QWidget):
             self.ed_model_name.setText(str(saved["model"]).strip())
         if saved.get("api_key"):
             self.ed_api_key.setText(str(saved["api_key"]).strip())
+        eff = str(saved.get("reasoning_effort") or "").strip().lower() or "auto"
+        for idx in range(self.cmb_reasoning.count()):
+            if self.cmb_reasoning.itemData(idx) == eff:
+                self.cmb_reasoning.setCurrentIndex(idx)
+                break
 
     def collect_llm_cfg(self) -> dict[str, Any]:
         raw_url = self.ed_base_url.text().strip().rstrip("/")
@@ -164,11 +180,13 @@ class SettingsPage(QWidget):
             raw_url = raw_url[:-3] + "/v1"
             self.ed_base_url.setText(raw_url)
         prov_key = self.cmb_provider.currentData() or self.cmb_provider.currentText()
+        reasoning_key = str(self.cmb_reasoning.currentData() or "auto")
         raw_cfg: dict[str, Any] = {
             "provider": str(prov_key),
             "base_url": raw_url,
             "model": self.ed_model_name.text().strip(),
             "api_key": self.ed_api_key.text().strip(),
+            "reasoning_effort": "" if reasoning_key == "auto" else reasoning_key,
         }
         llm_providers = get_llm_providers()
         if llm_providers and hasattr(llm_providers, "resolve_llm_config"):
@@ -177,6 +195,7 @@ class SettingsPage(QWidget):
                 base_url=raw_cfg["base_url"],
                 model=raw_cfg["model"],
                 api_key=raw_cfg["api_key"],
+                reasoning_effort=reasoning_key,
             )
         raw_cfg["complete"] = bool(raw_cfg["base_url"] and raw_cfg["model"])
         raw_cfg["missing"] = []
