@@ -20,8 +20,10 @@ from ia_desktop.llm.context_guard import (
     extract_error_text_and_status,
     format_unrecoverable_message,
     is_weekly_report_prompt,
+    next_reasoning_effort_fallback,
     parse_context_overflow,
     parse_max_output_limit,
+    to_openai_wire_reasoning_effort,
 )
 from ia_desktop.llm.presets import ensure_resolved
 from ia_desktop.net.http_client import http_request, http_stream, raise_for_status_with_detail
@@ -174,6 +176,8 @@ def chat_completion(
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
+    cur_effort = to_openai_wire_reasoning_effort(str(cfg.get("reasoning_effort") or "").strip())
+    tried_efforts: set[str] = set()
     while True:
         payload: dict[str, Any] = {
             "model": model,
@@ -181,9 +185,8 @@ def chat_completion(
             "temperature": temperature,
             "max_tokens": cur_max,
         }
-        effort = str(cfg.get("reasoning_effort") or "").strip()
-        if effort:
-            payload["reasoning_effort"] = effort
+        if cur_effort:
+            payload["reasoning_effort"] = cur_effort
         resp = _http_request("POST", url, headers=headers, json_body=payload, timeout=timeout)
         if resp.status_code in (400, 413, 422):
             body_txt = getattr(resp, "text", "") or ""
@@ -197,6 +200,12 @@ def chat_completion(
             out_cap = parse_max_output_limit(body_txt, resp.status_code)
             if out_cap is not None and out_cap < cur_max:
                 cur_max = out_cap
+                continue
+            if cur_effort and "reasoning_effort" in detect_unsupported_params(body_txt, resp.status_code):
+                tried_efforts.add(cur_effort.lower())
+                cur_effort = next_reasoning_effort_fallback(cur_effort, body_txt, tried_efforts) or ""
+                if cur_effort:
+                    tried_efforts.add(cur_effort.lower())
                 continue
             if resp.status_code == 400:
                 # 兼容部分本地网关或推理模型 (o1/o3/gpt-5 等) 拒绝 temperature/max_tokens 参数的场景
@@ -313,7 +322,8 @@ def stream_chat_completion(
 
     cur_messages: list[dict[str, Any]] = [dict(m) for m in messages]
     cur_max = max_tokens
-    cur_effort = str(cfg.get("reasoning_effort") or "").strip()
+    cur_effort = to_openai_wire_reasoning_effort(str(cfg.get("reasoning_effort") or "").strip())
+    tried_efforts: set[str] = set()
     dropped_all: list[str] = []
     compact_attempt = 0
     pending_note: str | None = None
@@ -427,7 +437,10 @@ def stream_chat_completion(
                     cur_max = out_cap
                     continue
                 if cur_effort and "reasoning_effort" in detect_unsupported_params(err_text, status, allow_ok_status=True):
-                    cur_effort = ""
+                    tried_efforts.add(cur_effort.lower())
+                    cur_effort = next_reasoning_effort_fallback(cur_effort, err_text, tried_efforts) or ""
+                    if cur_effort:
+                        tried_efforts.add(cur_effort.lower())
                     continue
             stream_err = exc
             break

@@ -39,9 +39,9 @@ PROVIDER_UI_ITEMS: tuple[tuple[str, str, str, str], ...] = (
 
 REASONING_UI_ITEMS: tuple[tuple[str, str], ...] = (
     ("自动 (推荐：本地小窗口 / 思考耗尽时自动关闭)", "auto"),
-    ("关闭思考 (off，最快直出正文)", "off"),
+    ("关闭思考 (none，最快直出正文)", "none"),
     ("低档思考 (low，上游默认)", "low"),
-    ("开启思考 (on，完整思维链)", "on"),
+    ("开启思考 (medium，完整思维链)", "medium"),
 )
 
 
@@ -169,8 +169,9 @@ class SettingsPage(QWidget):
         if saved.get("api_key"):
             self.ed_api_key.setText(str(saved["api_key"]).strip())
         eff = str(saved.get("reasoning_effort") or "").strip().lower() or "auto"
+        eff_ui = {"off": "none", "on": "medium"}.get(eff, eff)
         for idx in range(self.cmb_reasoning.count()):
-            if self.cmb_reasoning.itemData(idx) == eff:
+            if self.cmb_reasoning.itemData(idx) == eff_ui:
                 self.cmb_reasoning.setCurrentIndex(idx)
                 break
 

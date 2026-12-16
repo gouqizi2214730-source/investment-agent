@@ -1422,15 +1422,28 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
         finally:
             cif.reset_cn_index_fallback_state()
 
-        # 9. Reasoning effort adaptation: env override, local tight-window low->off, and stream exhaustion retry
+        # 9. Reasoning effort adaptation: canonical none/medium wire mapping, 400 value negotiation, local tight-window low->none, and stream exhaustion retry
         from ia_desktop.llm import presets as llm_presets
         self.assertEqual(llm_presets.normalize_reasoning_effort("auto"), "")
         self.assertEqual(llm_presets.normalize_reasoning_effort("OFF"), "off")
+        self.assertEqual(llm_presets.normalize_reasoning_effort("none"), "none")
         self.assertEqual(llm_presets.normalize_reasoning_effort("bogus"), "")
+        self.assertEqual(cg.to_openai_wire_reasoning_effort("off"), "none")
+        self.assertEqual(cg.to_openai_wire_reasoning_effort("on"), "medium")
+        self.assertEqual(cg.to_openai_wire_reasoning_effort("low"), "low")
+        self.assertEqual(cg.to_openai_wire_reasoning_effort(""), "")
+        lms_err = "Invalid 'reasoning_effort' value: 'off'. Supported values: none, minimal, low, medium, high, xhigh."
+        self.assertEqual(cg.parse_supported_reasoning_efforts(lms_err), ["none", "minimal", "low", "medium", "high", "xhigh"])
+        self.assertEqual(cg.next_reasoning_effort_fallback("off", lms_err), "none")
+        self.assertEqual(cg.next_reasoning_effort_fallback("on", lms_err), "medium")
+        self.assertEqual(cg.next_reasoning_effort_fallback("none", "Invalid 'reasoning_effort' value: 'none'. Supported values: on, off."), "off")
+        self.assertIsNone(cg.next_reasoning_effort_fallback("none", "Unsupported parameter: reasoning_effort"))
+        self.assertIsNone(cg.next_reasoning_effort_fallback("none", "Supported values are: 'low', 'medium', 'high'."))
+        self.assertIsNone(cg.next_reasoning_effort_fallback("none", "Invalid value for reasoning_effort", {"none", "off"}))
 
         cg.reset_reasoning_guard_state()
         try:
-            # 9a. Proactive low->off when local endpoint compacts into tight output budget (<=4096)
+            # 9a. Proactive low->none when local endpoint compacts into tight output budget (<=4096)
             local_efforts: list[str] = []
             local_client_res = types.SimpleNamespace(_client=types.SimpleNamespace(base_url="http://127.0.0.1:1234/v1"))
 
@@ -1451,9 +1464,9 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
                     log_fn=lambda _: None,
                 )
             self.assertEqual(r_loc, "LOCAL_OK")
-            self.assertEqual(local_efforts, ["low", "off"])
+            self.assertEqual(local_efforts, ["low", "none"])
 
-            # 9b. Reactive reasoning-only exhausted stream (including trailing usage chunk) switches next call to 'off'
+            # 9b. Reactive reasoning-only exhausted stream (including trailing usage chunk) switches next call to 'none'
             seen_efforts: list[str] = []
 
             class _ReasoningOnlyStream:
@@ -1480,7 +1493,7 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
                     _react_create, (), {"model": "m-think", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"reasoning_effort": "low"}, "stream": True}, log_fn=lambda _: None
                 )
             self.assertEqual(s2, "OK2")
-            self.assertEqual(seen_efforts, ["low", "off"])
+            self.assertEqual(seen_efforts, ["low", "none"])
 
             # 9c. content_filter does NOT trigger reasoning-exhaustion flip
             cf_efforts: list[str] = []
@@ -1493,14 +1506,57 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
                 list(cg.run_openai_create_with_guard(_cf_create, (), {"model": "m-cf", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"reasoning_effort": "low"}, "stream": True}, log_fn=lambda _: None))
             self.assertEqual(cf_efforts, ["low", "low"])
 
-            # 9d. Explicit MODEL_REASONING_EFFORT overrides caller
+            # 9d. Explicit MODEL_REASONING_EFFORT=off normalizes to canonical wire value 'none' (and 'on' -> 'medium')
             explicit_efforts: list[str] = []
             with mock.patch.dict(os.environ, {"MODEL_REASONING_EFFORT": "off"}, clear=False):
                 cg.run_openai_create_with_guard(
                     lambda **kw: explicit_efforts.append((kw.get("extra_body") or {}).get("reasoning_effort", "")) or "OK",
                     (), {"model": "m-exp", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"reasoning_effort": "low"}}, log_fn=lambda _: None,
                 )
-            self.assertEqual(explicit_efforts, ["off"])
+            self.assertEqual(explicit_efforts, ["none"])
+
+            # 9e. Invalid-value 400 negotiates 'off' -> 'none' (LM Studio) and 'none' -> 'off' (binary server) without stripping
+            neg_lms: list[str | None] = []
+            def _lms_400_create(**kwargs):
+                eff = (kwargs.get("extra_body") or {}).get("reasoning_effort")
+                neg_lms.append(eff)
+                if eff == "off":
+                    raise _FakeBadRequest(lms_err)
+                return "LMS_OK"
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("MODEL_REASONING_EFFORT", None)
+                self.assertEqual(cg.run_openai_create_with_guard(_lms_400_create, (), {"model": "m-lms", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"reasoning_effort": "off"}}, log_fn=lambda _: None), "LMS_OK")
+            self.assertEqual(neg_lms, ["off", "none"])
+
+            neg_bin: list[str | None] = []
+            def _bin_400_create(**kwargs):
+                eff = (kwargs.get("extra_body") or {}).get("reasoning_effort")
+                neg_bin.append(eff)
+                if eff == "none":
+                    raise _FakeBadRequest("Invalid 'reasoning_effort' value: 'none'. Supported values: on, off.")
+                return "BIN_OK"
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("MODEL_REASONING_EFFORT", None)
+                self.assertEqual(cg.run_openai_create_with_guard(_bin_400_create, (), {"model": "m-bin", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"reasoning_effort": "none"}}, log_fn=lambda _: None), "BIN_OK")
+            self.assertEqual(neg_bin, ["none", "off"])
+
+            # 9f. Local stream still exhausted with reasoning_effort='none' adds chat_template_kwargs on next call (and strips if 400)
+            tpl_seen: list[dict] = []
+            def _tpl_create(**kwargs):
+                eb = dict(kwargs.get("extra_body") or {})
+                tpl_seen.append(eb)
+                if len(tpl_seen) == 1:
+                    return _ReasoningOnlyStream()
+                if "chat_template_kwargs" in eb:
+                    raise _FakeBadRequest("Unsupported parameter: chat_template_kwargs")
+                return "TPL_STRIPPED_OK"
+            with mock.patch.dict(os.environ, {"MODEL_BASE_URL": "http://127.0.0.1:1234/v1"}, clear=False):
+                os.environ.pop("MODEL_REASONING_EFFORT", None)
+                list(cg.run_openai_create_with_guard(_tpl_create, (), {"model": "m-tpl", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"reasoning_effort": "none"}, "stream": True}, log_fn=lambda _: None))
+                r_tpl = cg.run_openai_create_with_guard(_tpl_create, (), {"model": "m-tpl", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"reasoning_effort": "none"}, "stream": True}, log_fn=lambda _: None)
+            self.assertEqual(r_tpl, "TPL_STRIPPED_OK")
+            self.assertEqual(tpl_seen[1].get("chat_template_kwargs"), {"enable_thinking": False})
+            self.assertNotIn("chat_template_kwargs", tpl_seen[2])
         finally:
             cg.reset_reasoning_guard_state()
 

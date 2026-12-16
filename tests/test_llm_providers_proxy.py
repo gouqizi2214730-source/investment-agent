@@ -366,7 +366,48 @@ class TestLLMProvidersProxy(unittest.TestCase):
             cfg = {"provider": "custom", "base_url": f"http://127.0.0.1:{srv.port}/v1", "model": "m-plain", "reasoning_effort": "off"}
             text = lp.stream_chat_completion("hello", config=cfg, max_tokens=64, timeout=5)
             self.assertEqual(text, "STRIP_OK")
-            self.assertEqual(eff_seen, ["off", None])
+            self.assertEqual(eff_seen, ["none", None])
+
+        # Value-only rejection switches none -> off instead of stripping (both stream and chat_completion)
+        bin_seen: list[str | None] = []
+
+        class _BinaryReasoningServer(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                eff = body.get("reasoning_effort")
+                bin_seen.append(eff)
+                if eff == "none":
+                    err = json.dumps({"error": {"message": "Invalid 'reasoning_effort' value: 'none'. Supported values: on, off."}}).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                if body.get("stream"):
+                    sse = b'data: {"choices":[{"delta":{"content":"BIN_STREAM_OK"}}]}\n\ndata: [DONE]\n\n'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(sse)))
+                    self.end_headers()
+                    self.wfile.write(sse)
+                else:
+                    raw = json.dumps({"choices": [{"message": {"content": "BIN_CHAT_OK"}}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        with _MiniServer(_BinaryReasoningServer) as srv:
+            cfg = {"provider": "custom", "base_url": f"http://127.0.0.1:{srv.port}/v1", "model": "m-bin", "reasoning_effort": "off"}
+            self.assertEqual(lp.stream_chat_completion("hello", config=cfg, max_tokens=64, timeout=5), "BIN_STREAM_OK")
+            self.assertEqual(lp.chat_completion([{"role": "user", "content": "hi"}], config=cfg, max_tokens=64, timeout=5)["content"], "BIN_CHAT_OK")
+            self.assertEqual(bin_seen, ["none", "off", "none", "off"])
 
 
 if __name__ == "__main__":

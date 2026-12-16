@@ -18,7 +18,7 @@ def _u(scheme: str, rest: str) -> str:
     return f"{scheme}://{rest}"
 
 
-VALID_REASONING_EFFORTS: tuple[str, ...] = ("", "auto", "off", "none", "low", "medium", "high", "on")
+VALID_REASONING_EFFORTS: tuple[str, ...] = ("", "auto", "off", "none", "minimal", "low", "medium", "high", "xhigh", "on")
 
 
 def normalize_reasoning_effort(raw: Any) -> str:

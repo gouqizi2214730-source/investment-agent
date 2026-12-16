@@ -342,7 +342,7 @@ def detect_unsupported_params(
     if not any(mk in low for mk in markers):
         return set()
     found: set[str] = set()
-    for param in ("reasoning_effort", "stream_options", "max_tokens", "temperature"):
+    for param in ("reasoning_effort", "chat_template_kwargs", "stream_options", "max_tokens", "temperature"):
         if param in low:
             found.add(param)
     return found
@@ -934,14 +934,20 @@ def strip_unsupported_from_kwargs(kwargs: dict[str, Any], bad_params: set[str]) 
     """Remove rejected optional parameters from an OpenAI SDK ``kwargs`` dict (mutates ``kwargs``)."""
     removed: list[str] = []
     extra = kwargs.get("extra_body")
-    if isinstance(extra, dict) and "reasoning_effort" in bad_params and "reasoning_effort" in extra:
-        new_extra = {k: v for k, v in extra.items() if k != "reasoning_effort"}
-        if new_extra:
-            kwargs["extra_body"] = new_extra
-        else:
-            kwargs.pop("extra_body", None)
-        removed.append("extra_body.reasoning_effort")
-    for p in ("reasoning_effort", "stream_options", "max_tokens", "temperature"):
+    if isinstance(extra, dict):
+        new_extra = dict(extra)
+        extra_changed = False
+        for ep in ("reasoning_effort", "chat_template_kwargs"):
+            if ep in bad_params and ep in new_extra:
+                new_extra.pop(ep, None)
+                removed.append(f"extra_body.{ep}")
+                extra_changed = True
+        if extra_changed:
+            if new_extra:
+                kwargs["extra_body"] = new_extra
+            else:
+                kwargs.pop("extra_body", None)
+    for p in ("reasoning_effort", "chat_template_kwargs", "stream_options", "max_tokens", "temperature"):
         if p in bad_params and p in kwargs:
             kwargs.pop(p, None)
             removed.append(p)
@@ -949,14 +955,114 @@ def strip_unsupported_from_kwargs(kwargs: dict[str, Any], bad_params: set[str]) 
 
 
 _LOCAL_PROVIDERS: frozenset[str] = frozenset({"lmstudio", "ollama", "vllm", "local_openai"})
-_VALID_REASONING_EFFORTS: frozenset[str] = frozenset({"off", "none", "low", "medium", "high", "on"})
+_VALID_REASONING_EFFORTS: frozenset[str] = frozenset(
+    {"off", "none", "minimal", "low", "medium", "high", "xhigh", "on"}
+)
+_KNOWN_EFFORT_TOKENS: frozenset[str] = _VALID_REASONING_EFFORTS | {"default"}
+_OPENAI_WIRE_EFFORT_MAP: dict[str, str] = {"off": "none", "on": "medium"}
+_DISABLE_REASONING_WIRE: str = "none"
+_EFFORT_FALLBACK_ORDER: dict[str, tuple[str, ...]] = {
+    "none": ("none", "off"),
+    "off": ("none", "off"),
+    "minimal": ("minimal", "low", "none", "default"),
+    "low": ("low", "minimal", "none", "default"),
+    "medium": ("medium", "high", "low", "on", "default"),
+    "high": ("high", "medium", "xhigh", "on", "default"),
+    "xhigh": ("xhigh", "high", "medium", "on", "default"),
+    "on": ("medium", "high", "low", "on", "default"),
+    "default": ("default", "medium", "low"),
+}
+_EFFORT_STRICT_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "off": ("none",),
+    "none": ("off",),
+    "on": ("medium",),
+}
+_RE_SUPPORTED_EFFORTS = re.compile(
+    r"(?:supported|allowed|valid)\s+(?:values?|settings?|options?)\s*(?:are)?\s*[:\-]?\s*([^\n.;}\]]+)"
+    r"|(?:must\s+be\s+one\s+of|expected\s+one\s+of|input\s+should\s+be)\s*[:\-]?\s*([^\n.;}\]]+)",
+    re.IGNORECASE,
+)
+_VALUE_REJECTION_MARKERS: tuple[str, ...] = (
+    "invalid_value",
+    "invalid value",
+    "invalid 'reasoning_effort'",
+    'invalid "reasoning_effort"',
+    "invalid reasoning_effort",
+    "must be one of",
+    "expected one of",
+    "input should be",
+    "enum",
+)
 _REASONING_EXHAUSTED_KEYS: set[tuple[str, str]] = set()
+_REASONING_TEMPLATE_DISABLE_KEYS: set[tuple[str, str]] = set()
 _TIGHT_LOCAL_MAX_TOKENS: int = 4096
 
 
 def reset_reasoning_guard_state() -> None:
     """Clear in-process reasoning-exhaustion markers (intended for tests)."""
     _REASONING_EXHAUSTED_KEYS.clear()
+    _REASONING_TEMPLATE_DISABLE_KEYS.clear()
+
+
+def to_openai_wire_reasoning_effort(raw: str) -> str:
+    """Map legacy/UI binary tokens (``off``/``on``) to canonical OpenAI ``/chat/completions`` values (``none``/``medium``).
+
+    LM Studio 0.4.x, Ollama ``/v1``, OpenAI, llama-server, and Gemini reject literal ``off``/``on`` on
+    ``/v1/chat/completions`` with HTTP 400 (``Supported values: none, minimal, low, medium, high, xhigh``)
+    even when internal warnings mention ``on``/``off``.
+    """
+    val = str(raw or "").strip().lower()
+    if not val:
+        return ""
+    return _OPENAI_WIRE_EFFORT_MAP.get(val, val)
+
+
+def parse_supported_reasoning_efforts(error_text: str) -> list[str]:
+    """Extract ordered, deduplicated ``reasoning_effort`` tokens advertised in a 400/422 error message."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for match in _RE_SUPPORTED_EFFORTS.finditer(str(error_text or "")):
+        chunk = match.group(1) or match.group(2) or ""
+        for tok in re.findall(r"[a-z]+", chunk.lower()):
+            if tok in _KNOWN_EFFORT_TOKENS and tok not in seen:
+                seen.add(tok)
+                out.append(tok)
+    return out
+
+
+def next_reasoning_effort_fallback(
+    current: str,
+    error_text: str,
+    tried: set[str] | frozenset[str] = frozenset(),
+) -> str | None:
+    """Return an alternate ``reasoning_effort`` wire value on an invalid-value rejection, or ``None`` to strip.
+
+    Returns ``None`` immediately when the server rejects the ``reasoning_effort`` parameter itself (e.g.
+    ``Unsupported parameter: reasoning_effort``) rather than its value, and never escalates a disable
+    request (``none``/``off``) into an enabled reasoning level.
+    """
+    cur = str(current or "").strip().lower()
+    if not cur:
+        return None
+    blocked = {str(t).strip().lower() for t in tried} | {cur}
+    supported = parse_supported_reasoning_efforts(error_text)
+    if supported:
+        sup_set = set(supported)
+        for cand in _EFFORT_FALLBACK_ORDER.get(cur, ()):
+            if cand in sup_set and cand not in blocked:
+                return cand
+        return None
+    low = str(error_text or "").lower()
+    if any(mk in low for mk in _VALUE_REJECTION_MARKERS):
+        for cand in _EFFORT_STRICT_SYNONYMS.get(cur, ()):
+            if cand not in blocked:
+                return cand
+    return None
+
+
+def _short_err_snippet(error_text: str, limit: int = 160) -> str:
+    flat = " ".join(str(error_text or "").split())
+    return flat[:limit] + ("..." if len(flat) > limit else "")
 
 
 def _configured_reasoning_effort() -> str:
@@ -1193,28 +1299,52 @@ def run_openai_create_with_guard(
     model_key = (base_url.rstrip("/").lower(), str(kwargs.get("model") or "").strip())
     configured_effort = _configured_reasoning_effort()
     if configured_effort:
+        wire_effort = to_openai_wire_reasoning_effort(configured_effort)
         prev_eff = _get_reasoning_effort(kwargs)
-        if _set_reasoning_effort(kwargs, configured_effort):
-            log_fn(f"  ℹ️ [llm-context-guard] 已按设置将 reasoning_effort 设为 {configured_effort}" + (f" (原 {prev_eff})" if prev_eff else ""))
+        if _set_reasoning_effort(kwargs, wire_effort):
+            norm_note = f" (由 {configured_effort} 规范化为 OpenAI 接口值)" if wire_effort != configured_effort else ""
+            log_fn(f"  ℹ️ [llm-context-guard] 已按设置将 reasoning_effort 设为 {wire_effort}{norm_note}" + (f" (原 {prev_eff})" if prev_eff else ""))
     elif model_key in _REASONING_EXHAUSTED_KEYS and _get_reasoning_effort(kwargs) not in ("off", "none", "on"):
-        if _set_reasoning_effort(kwargs, "off"):
-            log_fn("  ℹ️ [llm-context-guard] 上次调用思考链耗尽正文预算，本次自动切换 reasoning_effort=off")
+        if _set_reasoning_effort(kwargs, _DISABLE_REASONING_WIRE):
+            log_fn(f"  ℹ️ [llm-context-guard] 上次调用思考链耗尽正文预算，本次自动切换 reasoning_effort={_DISABLE_REASONING_WIRE}")
+
+    if is_local and model_key in _REASONING_TEMPLATE_DISABLE_KEYS and configured_effort not in ("on", "medium", "high", "xhigh"):
+        extra = dict(kwargs["extra_body"]) if isinstance(kwargs.get("extra_body"), dict) else {}
+        if "chat_template_kwargs" not in extra:
+            extra["chat_template_kwargs"] = {"enable_thinking": False}
+            kwargs["extra_body"] = extra
+            log_fn("  ℹ️ [llm-context-guard] 上次禁用 reasoning_effort 后仍耗尽思考预算，本次附加 chat_template_kwargs.enable_thinking=false")
 
     dropped_all: list[str] = []
     compact_attempt = 0
     reasoning_stripped = False
+    template_kwargs_stripped = False
+    tried_efforts: set[str] = set()
     last_exc: Exception | None = None
 
     def _mark_reasoning_exhausted(finish_reason: str | None) -> None:
-        if configured_effort in ("on", "medium", "high") or reasoning_stripped:
+        if configured_effort in ("on", "medium", "high", "xhigh"):
             return
-        if _get_reasoning_effort(kwargs) in ("off", "none"):
-            return
-        _REASONING_EXHAUSTED_KEYS.add(model_key)
         fr = finish_reason or "unknown"
+        cur_eff = _get_reasoning_effort(kwargs)
+        if not reasoning_stripped and cur_eff not in ("off", "none"):
+            _REASONING_EXHAUSTED_KEYS.add(model_key)
+            log_fn(
+                f"  ⚠️ [llm-context-guard] 检测到思考链耗尽全部输出预算（正文为空，finish_reason={fr}），"
+                f"后续重试将自动切换 reasoning_effort={_DISABLE_REASONING_WIRE}（亦可在模型设置中手动设为关闭思考）"
+            )
+            return
+        if is_local and model_key not in _REASONING_TEMPLATE_DISABLE_KEYS and not template_kwargs_stripped:
+            _REASONING_TEMPLATE_DISABLE_KEYS.add(model_key)
+            log_fn(
+                f"  ⚠️ [llm-context-guard] 关闭 reasoning_effort 后思考链仍耗尽输出预算（正文为空，finish_reason={fr}），"
+                "下次重试将附加 chat_template_kwargs.enable_thinking=false（兼容 llama-server/vLLM）"
+            )
+            return
         log_fn(
-            f"  ⚠️ [llm-context-guard] 检测到思考链耗尽全部输出预算（正文为空，finish_reason={fr}），"
-            "后续重试将自动切换 reasoning_effort=off（亦可在模型设置中手动设为关闭思考）"
+            f"  ⚠️ [llm-context-guard] 已发送关闭思考参数仍耗尽全部输出预算（正文为空，finish_reason={fr}）。"
+            "请在本地推理引擎（LM Studio / Ollama）右侧模型设置中手动关闭 Thinking/Reasoning 开关，"
+            "或将 Context Length 调高至 32768–65536 后重试。"
         )
 
     for _attempt in range(max_retries + 6):
@@ -1242,11 +1372,31 @@ def run_openai_create_with_guard(
                     log_fn(f"  [llm-context-guard] 检测到输出上限 {out_cap}，已自动收紧 max_tokens ({cur_max} → {out_cap}) 并重试")
                     continue
                 bad_params = detect_unsupported_params(err_text, status, allow_ok_status=from_stream)
+                if "reasoning_effort" in bad_params:
+                    cur_eff = _get_reasoning_effort(kwargs)
+                    if cur_eff:
+                        tried_efforts.add(cur_eff)
+                        alt_eff = next_reasoning_effort_fallback(cur_eff, err_text, tried_efforts)
+                        if alt_eff and _set_reasoning_effort(kwargs, alt_eff):
+                            tried_efforts.add(alt_eff)
+                            bad_params = bad_params - {"reasoning_effort"}
+                            log_fn(
+                                f"  [llm-context-guard] 后端拒绝 reasoning_effort={cur_eff!r}，"
+                                f"已自动切换为 {alt_eff!r} 并重试（{_short_err_snippet(err_text)}）"
+                            )
+                            if bad_params:
+                                extra_rm = strip_unsupported_from_kwargs(kwargs, bad_params)
+                                if extra_rm:
+                                    log_fn(f"  [llm-context-guard] 同时剔除不支持参数 {', '.join(extra_rm)}")
+                            continue
                 removed = strip_unsupported_from_kwargs(kwargs, bad_params) if bad_params else []
                 if removed:
                     if any("reasoning_effort" in r for r in removed):
                         reasoning_stripped = True
-                    log_fn(f"  [llm-context-guard] 后端不支持参数 {', '.join(removed)}，已自动剔除并重试")
+                    if any("chat_template_kwargs" in r for r in removed):
+                        template_kwargs_stripped = True
+                        _REASONING_TEMPLATE_DISABLE_KEYS.discard(model_key)
+                    log_fn(f"  [llm-context-guard] 后端不支持参数 {', '.join(removed)}，已自动剔除并重试（{_short_err_snippet(err_text)}）")
                     continue
                 raise
 
@@ -1278,7 +1428,8 @@ def run_openai_create_with_guard(
 
             # On local endpoints compacted into a tight output budget (<=4096), some GGUF models
             # (e.g. Qwen/Hermes in LM Studio) silently map unsupported 'low' -> 'on' and burn
-            # the entire budget in reasoning_content. Switch 'low' -> 'off' proactively in auto mode.
+            # the entire budget in reasoning_content. Switch 'low' -> 'none' (canonical OpenAI
+            # /v1/chat/completions wire value; literal 'off' is rejected with HTTP 400 by LM Studio).
             eff_max = kwargs.get("max_tokens")
             if (
                 is_local
@@ -1288,10 +1439,10 @@ def run_openai_create_with_guard(
                 and eff_max <= _TIGHT_LOCAL_MAX_TOKENS
                 and _get_reasoning_effort(kwargs) == "low"
             ):
-                if _set_reasoning_effort(kwargs, "off"):
+                if _set_reasoning_effort(kwargs, _DISABLE_REASONING_WIRE):
                     log_fn(
                         f"  ℹ️ [llm-context-guard] 本地模型紧凑窗口 (max_tokens={eff_max})，"
-                        "已自动将 reasoning_effort 从 low 切换为 off 以免思考链耗尽正文预算"
+                        f"已自动将 reasoning_effort 从 low 切换为 {_DISABLE_REASONING_WIRE} 以免思考链耗尽正文预算"
                     )
 
             comp = compact_messages_to_budget(messages, target_chars) if target_chars < before_chars else CompactionResult(
