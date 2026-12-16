@@ -345,6 +345,10 @@ def stream_chat_completion(
                 ) as resp:
                     raise_for_status_with_detail(resp)
                     for evt in _iter_sse_json(resp):
+                        if evt.get("type") == "error" or evt.get("error"):
+                            err_obj = evt.get("error")
+                            err_msg = err_obj.get("message") if isinstance(err_obj, dict) and err_obj.get("message") else str(err_obj or evt)
+                            raise RuntimeError(err_msg)
                         if evt.get("type") == "content_block_delta":
                             delta_obj = evt.get("delta") or {}
                             if delta_obj.get("text"):
@@ -370,6 +374,10 @@ def stream_chat_completion(
                     ctype = (resp.headers.get("content-type") or "").lower()
                     if "application/json" in ctype and "event-stream" not in ctype:
                         data = resp.json()
+                        if isinstance(data, dict) and data.get("error"):
+                            err_obj = data.get("error")
+                            err_msg = err_obj.get("message") if isinstance(err_obj, dict) and err_obj.get("message") else str(err_obj)
+                            raise RuntimeError(err_msg)
                         choices = data.get("choices") or []
                         msg_obj = (choices[0].get("message") or {}) if choices and isinstance(choices[0], dict) else {}
                         content = msg_obj.get("content") or msg_obj.get("reasoning_content") or ""
@@ -378,6 +386,10 @@ def stream_chat_completion(
                             return content
                     else:
                         for evt in _iter_sse_json(resp):
+                            if evt.get("error"):
+                                err_obj = evt.get("error")
+                                err_msg = err_obj.get("message") if isinstance(err_obj, dict) and err_obj.get("message") else str(err_obj)
+                                raise RuntimeError(err_msg)
                             choices = evt.get("choices") or []
                             if choices and isinstance(choices[0], dict):
                                 delta_obj = choices[0].get("delta") or {}
@@ -391,7 +403,7 @@ def stream_chat_completion(
         except Exception as exc:
             if not chunks:
                 status, err_text = extract_error_text_and_status(exc)
-                overflow = parse_context_overflow(err_text, status)
+                overflow = parse_context_overflow(err_text, status, allow_ok_status=True)
                 if overflow is not None:
                     cur_messages, cur_max, note, _ = _adapt_on_overflow(
                         cur_messages, cur_max, overflow, compact_attempt, dropped_all
@@ -400,7 +412,7 @@ def stream_chat_completion(
                         pending_note = note
                     compact_attempt += 1
                     continue
-                out_cap = parse_max_output_limit(err_text, status)
+                out_cap = parse_max_output_limit(err_text, status, allow_ok_status=True)
                 if out_cap is not None and out_cap < cur_max:
                     cur_max = out_cap
                     continue

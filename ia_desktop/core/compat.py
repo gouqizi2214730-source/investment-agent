@@ -781,11 +781,12 @@ def apply_openai_compat(openai_mod: Any) -> None:
     """Wrap ``openai`` SDK ``Completions.create`` with adaptive context-window & param guard."""
     if openai_mod is None:
         return
-    comp_cls = None
-    res_mod = getattr(openai_mod, "resources", None)
-    chat_mod = getattr(res_mod, "chat", None)
-    comp_mod = getattr(chat_mod, "completions", None)
-    comp_cls = getattr(comp_mod, "Completions", None)
+    comp_cls = getattr(openai_mod, "Completions", None)
+    if comp_cls is None:
+        res_mod = getattr(openai_mod, "resources", None)
+        chat_mod = getattr(res_mod, "chat", None)
+        comp_mod = getattr(chat_mod, "completions", None)
+        comp_cls = getattr(comp_mod, "Completions", None)
     if comp_cls is None:
         try:
             from openai.resources.chat.completions import Completions as _Completions  # type: ignore
@@ -809,12 +810,67 @@ def apply_openai_compat(openai_mod: Any) -> None:
         pass
 
 
+def _is_missing_price(val: Any) -> bool:
+    if val is None:
+        return True
+    try:
+        import pandas as pd  # type: ignore
+
+        return bool(pd.isna(val))
+    except Exception:
+        pass
+    try:
+        return bool(val != val)
+    except Exception:
+        return False
+
+
+def apply_yfinance_compat(yf_mod: Any) -> None:
+    """Strip trailing ``Close=NaN`` placeholder bars returned by Yahoo Finance (never fabricates prices)."""
+    if yf_mod is None:
+        return
+    ticker_cls = getattr(yf_mod, "Ticker", None)
+    orig_history = getattr(ticker_cls, "history", None) if ticker_cls is not None else None
+    if not callable(orig_history) or getattr(orig_history, "_ia_yf_patched", False):
+        return
+
+    def _patched_history(self: Any, *args: Any, **kwargs: Any) -> Any:
+        df = orig_history(self, *args, **kwargs)
+        try:
+            if df is not None and hasattr(df, "columns") and "Close" in df.columns and len(df) > 1:
+                close_col = df["Close"]
+                if _is_missing_price(close_col.iloc[-1]):
+                    n = len(df)
+                    trim_end = n - 1
+                    while trim_end > 0 and _is_missing_price(close_col.iloc[trim_end - 1]):
+                        trim_end -= 1
+                    if 0 < trim_end < n:
+                        df = df.iloc[:trim_end].copy()
+                        sym = str(getattr(self, "ticker", "") or "").strip()
+                        if sym:
+                            print(
+                                f"  [yf-compat] {sym}: 剔除末尾 {n - trim_end} 根 Close=NaN 占位空行（保留最近有效收盘）",
+                                flush=True,
+                            )
+        except Exception:
+            pass
+        return df
+
+    setattr(_patched_history, "_ia_yf_patched", True)
+    try:
+        ticker_cls.history = _patched_history
+    except Exception:
+        pass
+
+
 def patch_akshare_and_tushare_compat() -> None:
-    """Install lazy post-import hooks for ``akshare``, ``tushare``, and ``openai`` and patch already-loaded modules."""
+    """Install lazy post-import hooks for ``akshare``, ``tushare``, ``openai``, and ``yfinance``."""
     hooks = {
         "akshare": apply_akshare_compat,
         "tushare": apply_tushare_compat,
         "openai": apply_openai_compat,
+        "openai.resources.chat.completions.completions": apply_openai_compat,
+        "yfinance": apply_yfinance_compat,
     }
     for mod_name, hook in hooks.items():
         if mod_name in sys.modules:

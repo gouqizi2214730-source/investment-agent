@@ -229,7 +229,7 @@ def fetch_fuyao_index_batch_rows(
     end_ymd: str,
     api_key: str,
     base_url: str = DEFAULT_FUYAO_BASE,
-    timeout: float = 20.0,
+    timeout: float = 30.0,
 ) -> tuple[dict[str, list[dict[str, Any]]], str, bool]:
     """Fetch up to 10 A-share indices in one ``historical-batch`` HTTP GET call.
 

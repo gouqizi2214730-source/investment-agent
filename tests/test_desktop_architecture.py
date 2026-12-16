@@ -1148,6 +1148,111 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
                 cg.run_openai_create_with_guard(_tiny_ctx, (), {"messages": orig_msgs, "max_tokens": 2000}, log_fn=lambda _: None)
             self.assertEqual(cm_exit.exception.code, 1)
 
+        # 6. HTTP 200 SSE-deferred APIError (no 'Error code: 400 -' prefix, raised on stream iteration)
+        self.assertIsNone(cg.parse_context_overflow("request (36096 tokens) exceeds the available context size (16384 tokens)", 200))
+        self.assertIsNotNone(cg.parse_context_overflow("request (36096 tokens) exceeds the available context size (16384 tokens)", 200, allow_ok_status=True))
+
+        closed_streams: list[int] = []
+        stream_attempt = 0
+
+        class _FakeSSEApiError(Exception):
+            """Mimics openai._streaming.Stream raising APIError with no status_code prefix."""
+
+        class _FakeSSEStream:
+            def __init__(self, sid: int, chars: int) -> None:
+                self.sid = sid
+                self.chars = chars
+                self._step = 0
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                self._step += 1
+                if self.chars > 18000:
+                    if self._step == 1:
+                        return {"choices": [{"delta": {"role": "assistant"}}]}
+                    raise _FakeSSEApiError(
+                        'Engine protocol predict request returned 400: {"error":{"code":400,'
+                        '"message":"request (36096 tokens) exceeds the available context size (16384 tokens), try increasing it",'
+                        '"type":"exceed_context_size_error"}}'
+                    )
+                if self._step == 1:
+                    return {"choices": [{"delta": {"role": "assistant"}}]}
+                if self._step == 2:
+                    return {"choices": [{"delta": {"content": "Part1-"}}]}
+                if self._step == 3:
+                    return {"choices": [{"delta": {"content": "Part2"}}]}
+                raise StopIteration
+
+            def close(self) -> None:
+                closed_streams.append(self.sid)
+
+        def _sse_create(**kwargs):
+            nonlocal stream_attempt
+            stream_attempt += 1
+            return _FakeSSEStream(stream_attempt, cg.count_messages_chars(kwargs["messages"]))
+
+        guarded = cg.run_openai_create_with_guard(
+            _sse_create, (), {"messages": orig_msgs, "max_tokens": 32000, "stream": True}, log_fn=lambda _: None
+        )
+        events = list(guarded)
+        guarded.close()
+        self.assertEqual(stream_attempt, 2)
+        self.assertIn(1, closed_streams)  # failed stream closed before retry
+        self.assertEqual("".join(e["choices"][0]["delta"].get("content", "") for e in events), "Part1-Part2")
+
+        # 7. yfinance trailing Close=NaN placeholder stripper (pure-Python fake DataFrame)
+        class _FakeSeries:
+            def __init__(self, vals):
+                self._vals = list(vals)
+                self.iloc = self
+            def __getitem__(self, idx):
+                return self._vals[idx]
+
+        class _FakeDF:
+            def __init__(self, closes):
+                self.columns = ["Open", "Close"]
+                self._closes = list(closes)
+                self.iloc = self
+            def __len__(self):
+                return len(self._closes)
+            def __getitem__(self, key):
+                if key == "Close":
+                    return _FakeSeries(self._closes)
+                return _FakeDF(self._closes[key])
+            def copy(self):
+                return _FakeDF(self._closes)
+
+        class _FakeTicker:
+            def __init__(self, ticker):
+                self.ticker = ticker
+            def history(self, **kw):
+                return _FakeDF([127.53, 123.62, float("nan"), None] if self.ticker == "NVDA" else [float("nan")])
+
+        fake_yf = types.ModuleType("yfinance")
+        fake_yf.Ticker = _FakeTicker
+        compat.apply_yfinance_compat(fake_yf)
+        trimmed = _FakeTicker("NVDA").history(period="10y")
+        self.assertEqual(trimmed._closes, [127.53, 123.62])
+        all_nan = _FakeTicker("BAD").history(period="10y")
+        self.assertEqual(len(all_nan), 1)
+
+        # 8. Fuyao default batch timeout raised to 30s and transient failure logs fallback warning
+        from ia_desktop.sources import cn_index_fallback as cif, fuyao
+        self.assertGreaterEqual(inspect.signature(fuyao.fetch_fuyao_index_batch_rows).parameters["timeout"].default, 30.0)
+        cif.reset_cn_index_fallback_state()
+        logged_lines: list[str] = []
+        try:
+            with mock.patch.object(cif, "_fetch_from_fuyao", side_effect=TimeoutError("read timed out")), \
+                 mock.patch.object(cif, "fetch_from_ths_public", return_value=None), \
+                 mock.patch.object(cif, "_safe_print", side_effect=logged_lines.append):
+                with self.assertRaises(RuntimeError):
+                    cif.fetch_cn_index_daily("sh000001", cfg={"FUYAO_API_KEY": "k", "CN_INDEX_SOURCE_ORDER": "fuyao,ths"})
+            self.assertTrue(any("TimeoutError" in ln and "切往备选源" in ln for ln in logged_lines), logged_lines)
+        finally:
+            cif.reset_cn_index_fallback_state()
+
     def test_release_workflow_collects_py_mini_racer_for_legu_valuation(self):
         wf = (ROOT / ".github/workflows/release-exe.yml").read_text(encoding="utf-8")
         self.assertIn("--collect-all py_mini_racer", wf)

@@ -226,9 +226,15 @@ def extract_error_text_and_status(exc: BaseException) -> tuple[int | None, str]:
     return status_int, " | ".join(parts)
 
 
-def parse_context_overflow(error_text: str, status_code: int | None = None) -> ContextOverflowInfo | None:
+def parse_context_overflow(
+    error_text: str,
+    status_code: int | None = None,
+    *,
+    allow_ok_status: bool = False,
+) -> ContextOverflowInfo | None:
     """Parse provider error text into :class:`ContextOverflowInfo`, or ``None`` if unrelated."""
-    if status_code is not None and status_code not in _CONTEXT_HTTP_STATUSES:
+    allowed = _CONTEXT_HTTP_STATUSES | {200} if allow_ok_status else _CONTEXT_HTTP_STATUSES
+    if status_code is not None and status_code not in allowed:
         return None
     text = str(error_text or "")
     if not text.strip():
@@ -298,9 +304,15 @@ def parse_context_overflow(error_text: str, status_code: int | None = None) -> C
     return None
 
 
-def parse_max_output_limit(error_text: str, status_code: int | None = None) -> int | None:
+def parse_max_output_limit(
+    error_text: str,
+    status_code: int | None = None,
+    *,
+    allow_ok_status: bool = False,
+) -> int | None:
     """Parse a pure output-token cap error (e.g. ``max_tokens: 32000 > 8192``)."""
-    if status_code is not None and status_code not in _PARAM_HTTP_STATUSES:
+    allowed = _PARAM_HTTP_STATUSES | {200} if allow_ok_status else _PARAM_HTTP_STATUSES
+    if status_code is not None and status_code not in allowed:
         return None
     m = _RE_MAX_OUTPUT_CAP.search(str(error_text or ""))
     if not m:
@@ -313,12 +325,18 @@ def parse_max_output_limit(error_text: str, status_code: int | None = None) -> i
         return None
 
 
-def detect_unsupported_params(error_text: str, status_code: int | None = None) -> set[str]:
+def detect_unsupported_params(
+    error_text: str,
+    status_code: int | None = None,
+    *,
+    allow_ok_status: bool = False,
+) -> set[str]:
     """Identify rejected optional OpenAI parameters on HTTP 400/422 (non-overflow errors only)."""
-    if status_code is not None and status_code not in _PARAM_HTTP_STATUSES:
+    allowed = _PARAM_HTTP_STATUSES | {200} if allow_ok_status else _PARAM_HTTP_STATUSES
+    if status_code is not None and status_code not in allowed:
         return set()
     low = str(error_text or "").lower()
-    if not low or parse_context_overflow(low, status_code) is not None:
+    if not low or parse_context_overflow(low, status_code, allow_ok_status=allow_ok_status) is not None:
         return set()
     markers = ("unsupported", "unrecognized", "unknown", "unexpected", "not allowed", "not supported", "invalid", "extra inputs are not permitted", "extra_forbidden")
     if not any(mk in low for mk in markers):
@@ -930,6 +948,110 @@ def strip_unsupported_from_kwargs(kwargs: dict[str, Any], bad_params: set[str]) 
     return removed
 
 
+class _PrefetchedStream:
+    """Replay already-peeked leading SSE events, then delegate seamlessly to the underlying stream."""
+
+    def __init__(self, buffered: list[Any], remainder: Any, raw: Any) -> None:
+        self._buffered = buffered
+        self._idx = 0
+        self._iter = remainder
+        self._raw = raw
+
+    def __iter__(self) -> "_PrefetchedStream":
+        return self
+
+    def __next__(self) -> Any:
+        if self._idx < len(self._buffered):
+            item = self._buffered[self._idx]
+            self._idx += 1
+            return item
+        return next(self._iter)
+
+    def close(self) -> None:
+        close_fn = getattr(self._raw, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    def __enter__(self) -> "_PrefetchedStream":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self.close()
+        return False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._raw, name)
+
+
+def _close_quietly(obj: Any) -> None:
+    try:
+        close_fn = getattr(obj, "close", None)
+        if callable(close_fn):
+            close_fn()
+    except Exception:
+        pass
+
+
+def _event_error_message(ev: Any) -> str | None:
+    err = ev.get("error") if isinstance(ev, dict) else getattr(ev, "error", None)
+    if not err:
+        return None
+    if isinstance(err, dict):
+        msg = err.get("message") or err.get("detail") or err.get("msg")
+        if msg:
+            return str(msg)
+    return str(err)
+
+
+def _event_has_output(ev: Any) -> bool:
+    choices = ev.get("choices") if isinstance(ev, dict) else getattr(ev, "choices", None)
+    if not choices or not isinstance(choices, (list, tuple)):
+        return False
+    c0 = choices[0]
+    if isinstance(c0, dict):
+        if c0.get("finish_reason"):
+            return True
+        delta = c0.get("delta") or c0.get("message") or {}
+        if isinstance(delta, dict):
+            return bool(delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning"))
+        return False
+    if getattr(c0, "finish_reason", None):
+        return True
+    delta = getattr(c0, "delta", None) or getattr(c0, "message", None)
+    if delta is None:
+        return False
+    return bool(
+        getattr(delta, "content", None)
+        or getattr(delta, "reasoning_content", None)
+        or getattr(delta, "reasoning", None)
+    )
+
+
+def _prime_stream(res: Any, max_peek: int = 6) -> Any:
+    """Peek leading SSE frames so HTTP 200 SSE-embedded ``APIError`` triggers retry before returning."""
+    it = iter(res)
+    buffered: list[Any] = []
+    try:
+        while len(buffered) < max_peek:
+            try:
+                ev = next(it)
+            except StopIteration:
+                _close_quietly(res)
+                return _PrefetchedStream(buffered, iter(()), res)
+            err_msg = _event_error_message(ev)
+            if err_msg and not buffered:
+                raise RuntimeError(err_msg)
+            if err_msg and not any(_event_has_output(x) for x in buffered):
+                raise RuntimeError(err_msg)
+            buffered.append(ev)
+            if _event_has_output(ev):
+                break
+        return _PrefetchedStream(buffered, it, res)
+    except BaseException:
+        _close_quietly(res)
+        raise
+
+
 def run_openai_create_with_guard(
     call_fn: Callable[..., Any],
     call_args: tuple[Any, ...],
@@ -951,20 +1073,30 @@ def run_openai_create_with_guard(
     last_exc: Exception | None = None
 
     for _attempt in range(max_retries + 6):
+        from_stream = False
         try:
-            return call_fn(*call_args, **kwargs)
+            res = call_fn(*call_args, **kwargs)
+            if (
+                kwargs.get("stream")
+                and res is not None
+                and not isinstance(res, (str, bytes, dict, list, tuple))
+                and hasattr(res, "__iter__")
+            ):
+                from_stream = True
+                return _prime_stream(res)
+            return res
         except Exception as exc:
             last_exc = exc
             status, err_text = extract_error_text_and_status(exc)
-            overflow = parse_context_overflow(err_text, status)
+            overflow = parse_context_overflow(err_text, status, allow_ok_status=from_stream)
             if overflow is None:
-                out_cap = parse_max_output_limit(err_text, status)
+                out_cap = parse_max_output_limit(err_text, status, allow_ok_status=from_stream)
                 cur_max = kwargs.get("max_tokens")
                 if out_cap is not None and isinstance(cur_max, int) and cur_max > out_cap:
                     kwargs["max_tokens"] = out_cap
                     log_fn(f"  [llm-context-guard] 检测到输出上限 {out_cap}，已自动收紧 max_tokens ({cur_max} → {out_cap}) 并重试")
                     continue
-                bad_params = detect_unsupported_params(err_text, status)
+                bad_params = detect_unsupported_params(err_text, status, allow_ok_status=from_stream)
                 removed = strip_unsupported_from_kwargs(kwargs, bad_params) if bad_params else []
                 if removed:
                     log_fn(f"  [llm-context-guard] 后端不支持参数 {', '.join(removed)}，已自动剔除并重试")

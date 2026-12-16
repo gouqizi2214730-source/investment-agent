@@ -301,6 +301,40 @@ class TestLLMProvidersProxy(unittest.TestCase):
                 lp.stream_chat_completion(long_prompt, config=tiny_cfg, max_tokens=1024, timeout=5)
             self.assertEqual(len(seen), 1)  # fast-failed without retrying or calling chat_completion
 
+        # HTTP 200 SSE-embedded error frame (e.g. LM Studio engine protocol)
+        sse_err_seen: list[int] = []
+
+        class _Sse200ErrorServer(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                n = sum(len(str(m.get("content", ""))) for m in body.get("messages", []))
+                sse_err_seen.append(n)
+                if n > 2500:
+                    payload = json.dumps({
+                        "error": {
+                            "message": f'Engine protocol predict request returned 400: {{"error":{{"code":400,"message":"request ({n} tokens) exceeds the available context size (4096 tokens)","type":"exceed_context_size_error"}}}}'
+                        }
+                    })
+                    sse = f"data: {payload}\n\ndata: [DONE]\n\n".encode("utf-8")
+                else:
+                    sse = b'data: {"choices":[{"delta":{"content":"SSE200_OK"}}]}\n\ndata: [DONE]\n\n'
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(sse)))
+                self.end_headers()
+                self.wfile.write(sse)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        with _MiniServer(_Sse200ErrorServer) as srv:
+            cfg = {"provider": "custom", "base_url": f"http://127.0.0.1:{srv.port}/v1", "model": "m-4k"}
+            text = lp.stream_chat_completion(long_prompt, config=cfg, max_tokens=2048, timeout=5)
+            self.assertEqual(text, "SSE200_OK")
+            self.assertGreaterEqual(len(sse_err_seen), 2)
+            self.assertLessEqual(sse_err_seen[-1], 2500)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

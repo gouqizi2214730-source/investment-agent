@@ -639,15 +639,17 @@ def fetch_cn_index_daily(
         except Exception as exc:
             err_s = str(exc)
             errors.append(f"{provider}: {err_s[:140]}")
-            if provider == "fuyao" and isinstance(exc, FuyaoApiError):
-                if exc.is_rate_limit:
+            if provider == "fuyao":
+                if isinstance(exc, FuyaoApiError) and exc.is_rate_limit:
                     with _STATE_LOCK:
                         _PROVIDER_DISABLED["fuyao"] = "429/4001频率超限"
                     _safe_print("  [cn-index-router] 同花顺扶摇 API 触发限流(429/4001)，已熔断避免重试并切往备选源")
-                elif exc.is_auth_error:
+                elif isinstance(exc, FuyaoApiError) and exc.is_auth_error:
                     with _STATE_LOCK:
                         _PROVIDER_DISABLED["fuyao"] = f"鉴权失败({exc.code})"
                     _safe_print(f"  [cn-index-router] 同花顺扶摇 API Key 无效/无权限(code={exc.code})，已熔断并切往备选源")
+                else:
+                    _safe_print(f"  [cn-index-router] ⚠️ 同花顺扶摇 API 获取失败({type(exc).__name__}: {err_s[:100]})，切往备选源")
             elif provider == "em" and _is_em_throttle_error(err_s):
                 with _STATE_LOCK:
                     _PROVIDER_DISABLED["em"] = "push2限流/断连"
