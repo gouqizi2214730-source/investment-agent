@@ -3,23 +3,29 @@
 Provides unit-verified (``amount`` strictly in CNY yuan) failover across:
 1. ``fuyao``: 同花顺扶摇金融数据 API (``fuyao.aicubes.cn``, 1-shot batch for 6 indices, rolling 5y)
 2. ``ths``:   同花顺免费公开行情日K (``d.10jqka.com.cn/v4/line/zs_{code}/01/{year}.js``)
-3. ``tx``:    腾讯证券日K (``proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get``)
+3. ``tx``:    腾讯证券日K (``proxy.finance.qq.com`` 主 + ``web.ifzq.gtimg.cn`` 纯 JSON 镜像)
 4. ``em``:    东方财富日K (AkShare ``index_zh_daily_em``) with push2 IP-throttle circuit breaker
+5. ``sina``:  新浪财经日K (``CN_MarketData.getKLineData``, 1-shot 2500 bars, OHLCV-only; skipped when ``amount`` is required)
 """
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
-from datetime import datetime, timedelta
+import urllib.parse
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-DEFAULT_CN_INDEX_SOURCE_ORDER: str = "fuyao,ths,tx,em"
+SHANGHAI_TZ: timezone = timezone(timedelta(hours=8))
+DEFAULT_CN_INDEX_SOURCE_ORDER: str = "fuyao,ths,tx,em,sina"
 DEFAULT_THS_PUBLIC_LINE_BASE: str = "https://d.10jqka.com.cn/v4/line"
 DEFAULT_TENCENT_CN_KLINE: str = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
+DEFAULT_TENCENT_CN_KLINE_MIRROR: str = "https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get"
+DEFAULT_SINA_CN_KLINE: str = "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData"
 
-VALID_PROVIDERS: tuple[str, ...] = ("fuyao", "ths", "tx", "em")
+VALID_PROVIDERS: tuple[str, ...] = ("fuyao", "ths", "tx", "em", "sina")
 STANDARD_COLUMNS: list[str] = ["date", "open", "close", "high", "low", "volume", "amount"]
 
 # Verified mapping from canonical EM symbol -> 同花顺 zs_ index code (adata index_code_rel_ths)
@@ -51,6 +57,7 @@ _PROVIDER_LABELS: dict[str, str] = {
     "ths": "同花顺公开行情",
     "tx": "腾讯证券日K",
     "em": "东方财富(AkShare)",
+    "sina": "新浪财经日K(无成交额)",
 }
 
 _STATE_LOCK = threading.RLock()
@@ -134,8 +141,8 @@ def to_ths_index_code(symbol: str) -> str:
 
 
 def _resolve_date_window(start_date: str = "", end_date: str = "") -> tuple[str, str]:
-    """Return ``(start_yyyymmdd, end_yyyymmdd)`` honoring ``CN_INDEX_HISTORY_PERIOD`` (default 10y)."""
-    today = datetime.now()
+    """Return ``(start_yyyymmdd, end_yyyymmdd)`` in Asia/Shanghai (UTC+8), honoring ``CN_INDEX_HISTORY_PERIOD`` (default 10y)."""
+    today = datetime.now(SHANGHAI_TZ)
     end_clean = str(end_date or "").replace("-", "").strip()
     if len(end_clean) != 8 or not end_clean.isdigit():
         end_clean = today.strftime("%Y%m%d")
@@ -146,7 +153,7 @@ def _resolve_date_window(start_date: str = "", end_date: str = "") -> tuple[str,
 
     period = os.environ.get("CN_INDEX_HISTORY_PERIOD", "10y").strip().lower()
     if period == "ytd":
-        start_dt = datetime(today.year, 1, 1)
+        start_dt = datetime(today.year, 1, 1, tzinfo=SHANGHAI_TZ)
     elif period == "max":
         start_dt = today - timedelta(days=365 * 15)
     elif period.endswith("y") and period[:-1].isdigit():
@@ -164,13 +171,17 @@ def _resolve_date_window(start_date: str = "", end_date: str = "") -> tuple[str,
 
 
 def _to_float(val: Any) -> float | None:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return None
+    if isinstance(val, (int, float)):
+        out = float(val)
+        return out if math.isfinite(out) else None
     s = str(val).strip()
-    if not s or s in ("--", "None", "null", "nan", "NaN"):
+    if not s or s.lower() in ("--", "none", "null", "nan", "inf", "-inf"):
         return None
     try:
-        return float(s)
+        out = float(s)
+        return out if math.isfinite(out) else None
     except ValueError:
         return None
 
@@ -284,17 +295,25 @@ def parse_ths_jsonp_rows(text: str) -> list[dict[str, Any]]:
 
 
 def parse_tencent_kline_payload(text: str, symbol: str) -> list[dict[str, Any]]:
-    """Parse 腾讯证券 ``newfqkline/get`` JSONP payload into standardized rows.
+    """Parse 腾讯证券 ``newfqkline/get`` (or ``fqkline/get``) JSON / JSONP payload into standardized rows.
 
-    Matches AkShare ``index_zh_daily_tx`` field layout & units:
-    - ``[0]=date, [1]=open, [2]=close, [3]=high, [4]=low, [5]=volume(手/股), [7]=turnover, [8]=amount(万元)``
+    Field layout & units:
+    - ``[0]=date, [1]=open, [2]=close, [3]=high, [4]=low, [5]=volume(手/股)``
+    - Optional ``[8]=amount(万元)`` on ``newfqkline`` (absent on 6-col ``fqkline`` → ``0.0``)
     - ``volume`` converted to 股 (×100 except sh688/sh689)
     - ``amount`` converted from 万元 → **元** (×10000)
     """
-    if not text or "={" not in text:
+    raw = str(text or "").strip()
+    if not raw:
         return []
-    eq_pos = text.find("={")
-    payload = json.loads(text[eq_pos + 1 :])
+    if raw.startswith("{"):
+        payload = json.loads(raw)
+    elif "={" in raw:
+        payload = json.loads(raw[raw.find("={") + 1 :])
+    else:
+        return []
+    if not isinstance(payload, dict):
+        return []
     data_map = payload.get("data")
     if not isinstance(data_map, dict):
         return []
@@ -309,7 +328,7 @@ def parse_tencent_kline_payload(text: str, symbol: str) -> list[dict[str, Any]]:
     vol_mult = 1.0 if norm.startswith(("sh688", "sh689")) else 100.0
     rows: list[dict[str, Any]] = []
     for item in raw_rows:
-        if not isinstance(item, (list, tuple)) or len(item) < 9:
+        if not isinstance(item, (list, tuple)) or len(item) < 6:
             continue
         d_iso = _fmt_iso_date(item[0])
         o_v = _to_float(item[1])
@@ -317,7 +336,7 @@ def parse_tencent_kline_payload(text: str, symbol: str) -> list[dict[str, Any]]:
         h_v = _to_float(item[3])
         l_v = _to_float(item[4])
         vol = _to_float(item[5])
-        amt_wan = _to_float(item[8])
+        amt_wan = _to_float(item[8]) if len(item) >= 9 else None
         if not d_iso or c_v is None or c_v <= 0:
             continue
         rows.append({
@@ -328,6 +347,54 @@ def parse_tencent_kline_payload(text: str, symbol: str) -> list[dict[str, Any]]:
             "low": l_v if l_v is not None else c_v,
             "volume": (vol * vol_mult) if vol is not None else 0.0,
             "amount": (amt_wan * 10000.0) if amt_wan is not None else 0.0,
+        })
+    return rows
+
+
+def build_sina_kline_url(
+    symbol: str,
+    *,
+    count: int = 2500,
+    scale: int = 240,
+    base_url: str = DEFAULT_SINA_CN_KLINE,
+) -> str:
+    """Build Sina ``CN_MarketData.getKLineData`` URL (from ``cn-market-data``; no ``amount`` field)."""
+    norm = normalize_cn_symbol(symbol)
+    params = urllib.parse.urlencode({
+        "symbol": norm,
+        "scale": str(scale),
+        "ma": "no",
+        "datalen": str(max(1, min(2500, int(count)))),
+    })
+    sep = "&" if "?" in base_url else "?"
+    return f"{base_url}{sep}{params}"
+
+
+def parse_sina_kline_rows(payload: Any) -> list[dict[str, Any]]:
+    """Parse Sina ``CN_MarketData.getKLineData`` JSON rows (``volume`` in 股, ``amount`` absent → ``0.0``)."""
+    data = json.loads(payload) if isinstance(payload, str) else payload
+    if not isinstance(data, list):
+        return []
+    rows: list[dict[str, Any]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        d_iso = _fmt_iso_date(item.get("day"))
+        o_v = _to_float(item.get("open"))
+        h_v = _to_float(item.get("high"))
+        l_v = _to_float(item.get("low"))
+        c_v = _to_float(item.get("close"))
+        vol = _to_float(item.get("volume"))
+        if not d_iso or c_v is None or c_v <= 0:
+            continue
+        rows.append({
+            "date": d_iso,
+            "open": o_v if o_v is not None else c_v,
+            "close": c_v,
+            "high": h_v if h_v is not None else c_v,
+            "low": l_v if l_v is not None else c_v,
+            "volume": vol if vol is not None else 0.0,
+            "amount": 0.0,  # Sina K-line omits turnover; never use for sh000001/sz399001 amount
         })
     return rows
 
@@ -439,7 +506,7 @@ def fetch_from_tencent_cn(
     cfg: dict[str, Any] | None = None,
     max_chunks: int | None = None,
 ) -> Any:
-    """Fetch A-share index daily OHLCV + amount (CNY yuan) via 腾讯证券 ``newfqkline/get`` (2-year chunks)."""
+    """Fetch A-share index daily OHLCV + amount (CNY yuan) via 腾讯证券 ``newfqkline/get`` (2-year chunks, dual-host mirror)."""
     base_url = _cfg_value("EP_TENCENT_CN_KLINE", DEFAULT_TENCENT_CN_KLINE, cfg)
     norm = normalize_cn_symbol(symbol)
     start_ymd, end_ymd = _resolve_date_window(start_date, end_date)
@@ -456,6 +523,11 @@ def fetch_from_tencent_cn(
     if max_chunks is not None and max_chunks > 0:
         chunks = chunks[:max_chunks]
 
+    candidate_urls = [base_url]
+    if base_url.rstrip("/") == DEFAULT_TENCENT_CN_KLINE and DEFAULT_TENCENT_CN_KLINE_MIRROR not in candidate_urls:
+        candidate_urls.append(DEFAULT_TENCENT_CN_KLINE_MIRROR)
+    active_url = candidate_urls[0]
+
     headers = {
         "User-Agent": _BROWSER_UA,
         "Referer": "https://gu.qq.com/",
@@ -465,15 +537,28 @@ def fetch_from_tencent_cn(
     sess = _direct_requests_session()
     try:
         for idx, (y_lo, y_hi) in enumerate(chunks):
-            params = {
-                "_var": "kline_dayqfq",
-                "param": f"{norm},day,{y_lo}-01-01,{y_hi}-12-31,640,qfq",
-                "r": "0.8205512681390605",
-            }
-            resp = sess.get(base_url, params=params, headers=headers, timeout=15.0)
-            resp.raise_for_status()
-            chunk_rows = parse_tencent_kline_payload(resp.text, norm)
+            urls_to_try = [active_url] + [u for u in candidate_urls if u != active_url]
+            chunk_rows: list[dict[str, Any]] = []
+            last_err: Exception | None = None
+            for cand_url in urls_to_try:
+                params: dict[str, str] = {"param": f"{norm},day,{y_lo}-01-01,{y_hi}-12-31,640,qfq"}
+                if "proxy.finance.qq.com" in cand_url:
+                    params["_var"] = "kline_dayqfq"
+                try:
+                    resp = sess.get(cand_url, params=params, headers=headers, timeout=15.0)
+                    resp.raise_for_status()
+                    parsed = parse_tencent_kline_payload(resp.text, norm)
+                    if parsed:
+                        chunk_rows = parsed
+                        active_url = cand_url
+                        break
+                    last_err = RuntimeError(f"腾讯证券({cand_url})未返回 {norm} ({y_lo}-{y_hi}) 有效日K")
+                except Exception as exc:
+                    last_err = exc
+                    continue
             if idx == 0 and not chunk_rows:
+                if last_err is not None:
+                    raise last_err
                 raise RuntimeError(f"腾讯证券未返回 {norm} ({y_lo}-{y_hi}) 有效日K与成交额")
             all_rows.extend(chunk_rows)
             if not chunk_rows:
@@ -482,6 +567,50 @@ def fetch_from_tencent_cn(
         sess.close()
 
     df = _rows_to_dataframe(all_rows)
+    if len(df) > 0:
+        start_iso = _fmt_iso_date(start_ymd)
+        end_iso = _fmt_iso_date(end_ymd)
+        df = df[(df["date"] >= start_iso) & (df["date"] <= end_iso)].reset_index(drop=True)
+    return df
+
+
+def fetch_from_sina_cn(
+    symbol: str,
+    *,
+    start_date: str = "",
+    end_date: str = "",
+    cfg: dict[str, Any] | None = None,
+    datalen: int | None = None,
+    fetcher: Callable[[str], str] | None = None,
+) -> Any:
+    """Fetch A-share index daily OHLCV (up to 2500 bars, NO ``amount``) via Sina ``CN_MarketData.getKLineData``."""
+    base_url = _cfg_value("EP_SINA_CN_KLINE", DEFAULT_SINA_CN_KLINE, cfg)
+    norm = normalize_cn_symbol(symbol)
+    start_ymd, end_ymd = _resolve_date_window(start_date, end_date)
+    count = int(datalen) if (datalen is not None and datalen > 0) else 2500
+    url = build_sina_kline_url(norm, count=count, base_url=base_url)
+
+    if fetcher is not None:
+        raw_text = fetcher(url)
+    else:
+        sess = _direct_requests_session()
+        try:
+            resp = sess.get(
+                url,
+                headers={
+                    "User-Agent": _BROWSER_UA,
+                    "Referer": "https://finance.sina.com.cn/",
+                    "Accept": "application/json, text/plain, */*",
+                },
+                timeout=15.0,
+            )
+            resp.raise_for_status()
+            raw_text = resp.text
+        finally:
+            sess.close()
+
+    rows = parse_sina_kline_rows(raw_text)
+    df = _rows_to_dataframe(rows)
     if len(df) > 0:
         start_iso = _fmt_iso_date(start_ymd)
         end_iso = _fmt_iso_date(end_ymd)
@@ -608,6 +737,11 @@ def fetch_cn_index_daily(
                 df = fetch_from_ths_public(norm, start_date=start_date, end_date=end_date, cfg=cfg)
             elif provider == "tx":
                 df = fetch_from_tencent_cn(norm, start_date=start_date, end_date=end_date, cfg=cfg)
+            elif provider == "sina":
+                if require_amt:
+                    errors.append("sina: 新浪K线不含成交额(amount)，跳过上证/深证成指")
+                    continue
+                df = fetch_from_sina_cn(norm, start_date=start_date, end_date=end_date, cfg=cfg)
             elif provider == "em":
                 if not callable(em_fn):
                     continue
@@ -709,3 +843,25 @@ def test_tencent_cn_index(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         return {"id": "tencent_cn", "ok": False, "status": 500, "message": "腾讯证券返回空或缺少成交额"}
     except Exception as exc:
         return {"id": "tencent_cn", "ok": False, "status": 500, "message": f"腾讯证券测试失败: {exc}"}
+
+
+def test_sina_cn_index(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Verify Sina ``CN_MarketData.getKLineData`` returns live OHLCV for ``sz399006`` (no ``amount``)."""
+    t0 = time.monotonic()
+    try:
+        df = fetch_from_sina_cn("sz399006", datalen=10, cfg=cfg)
+        ms = int((time.monotonic() - t0) * 1000)
+        if _validate_index_df(df, require_amount=False):
+            last = df.iloc[-1]
+            return {
+                "id": "sina_cn",
+                "ok": True,
+                "status": 200,
+                "message": (
+                    f"OK (200, {ms}ms) — 新浪财经日K可用 "
+                    f"(创业板指 {float(last['close']):.2f} @ {last['date']}；不含成交额，仅作非成交额指数备源)"
+                ),
+            }
+        return {"id": "sina_cn", "ok": False, "status": 500, "message": "新浪财经日K返回为空"}
+    except Exception as exc:
+        return {"id": "sina_cn", "ok": False, "status": 500, "message": f"新浪财经日K测试失败: {exc}"}

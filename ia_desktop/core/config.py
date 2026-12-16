@@ -143,7 +143,11 @@ def load_data_source_config() -> dict[str, Any]:
 
     raw_order = str(cfg.get("CN_INDEX_SOURCE_ORDER", "")).strip()
     order_parts = [p.strip().lower() for p in raw_order.replace(";", ",").split(",") if p.strip()]
-    if order_parts in (["ifind", "ths", "tx", "em"], ["fuyao", "ifind", "ths", "tx", "em"]):
+    if order_parts in (
+        ["ifind", "ths", "tx", "em"],
+        ["fuyao", "ifind", "ths", "tx", "em"],
+        ["fuyao", "ths", "tx", "em"],
+    ):
         cfg["CN_INDEX_SOURCE_ORDER"] = DEFAULT_SOURCE_CONFIG["CN_INDEX_SOURCE_ORDER"]
     elif "ifind" in order_parts:
         cleaned_parts = [p for p in order_parts if p != "ifind"]

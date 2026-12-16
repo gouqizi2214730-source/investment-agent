@@ -40,11 +40,13 @@ from ia_desktop.ui.widgets import make_table
 
 SOURCE_FORM_FIELDS: tuple[tuple[str, str, str], ...] = (
     ("GLOBAL_PROXY", "🌐 全局网络代理 (FRED/IMF/BIS/HKMA 等境外源，如 http://127.0.0.1:7890；留空自动探测系统代理/直连/本地端口)", "network"),
-    ("CN_INDEX_SOURCE_ORDER", "🇨🇳 A股指数与成交额容灾顺序 (fuyao=扶摇API, ths=同花顺公开, tx=腾讯, em=东财)", "cn_index_order"),
+    ("CN_INDEX_SOURCE_ORDER", "🇨🇳 A股指数与成交额容灾顺序 (fuyao=扶摇, ths=同花顺公开, tx=腾讯, em=东财, sina=新浪兜底)", "cn_index_order"),
     ("FUYAO_API_KEY", "🇨🇳 同花顺扶摇 API Key (推荐！1次批量拉齐6大A股指数，后台 fuyao.aicubes.cn/admin 签发)", "fuyao"),
     ("EP_FUYAO_BASE", "🇨🇳 同花顺扶摇 API 根地址 (默认 https://fuyao.aicubes.cn，支持自定义镜像)", "fuyao"),
     ("EP_THS_PUBLIC_LINE_BASE", "🇨🇳 同花顺公开行情日K接口 (免Token，自动绕开东财 push2 限流)", "ths_public"),
-    ("EP_TENCENT_CN_KLINE", "🇨🇳 腾讯证券 A股指数日K接口 (免Token，双保险备源)", "tencent_cn"),
+    ("EP_TENCENT_CN_KLINE", "🇨🇳 腾讯证券 A股指数日K接口 (免Token，自动切 web.ifzq 镜像)", "tencent_cn"),
+    ("EP_SINA_CN_KLINE", "🇨🇳 新浪财经 A股日K兜底接口 (免Token·1次10年，不含成交额仅作备源)", "sina_cn"),
+    ("EP_EM_DATACENTER_BASE", "🇨🇳 东财数据中心 JSON 接口 (两融容灾/口径修正，南向与LPR单页极速)", "em_datacenter"),
     ("TUSHARE_TOKEN", "🇨🇳 Tushare Token (可选；若为 1次/小时免费号且已配扶摇，建议点右侧 ✕ 清空跳过 61s 等待)", "tushare"),
     ("AKSHARE_ENABLED", "🇨🇳 AkShare 开关 (true/false，中国央行/A股/港股/社融)", "akshare"),
     ("HKMA_ENDPOINT", "🇭🇰 HKMA 香港金管局 (港元利率/汇率/总结余/存款/按揭)", "hkma"),

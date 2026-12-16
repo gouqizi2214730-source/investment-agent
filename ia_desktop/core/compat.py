@@ -661,11 +661,24 @@ def apply_akshare_compat(ak_mod: Any, cfg: dict[str, Any] | None = None) -> None
                 _wrap_cn_index_daily_router(target_fn, target_name=target_name, cfg=cfg),
             )
             continue
+        if upstream_name in ("stock_margin_sse", "stock_margin_szse", "stock_hsgt_hist_em", "macro_china_lpr"):
+            from ia_desktop.sources import cn_datacenter as cndc
+
+            if upstream_name == "stock_margin_sse":
+                setattr(ak_mod, upstream_name, cndc.wrap_margin_sse(target_fn, is_default=(target_name == "stock_margin_sse"), cfg=cfg))
+                continue
+            if upstream_name == "stock_margin_szse":
+                setattr(ak_mod, upstream_name, cndc.wrap_margin_szse(target_fn, is_default=(target_name == "stock_margin_szse"), cfg=cfg))
+                continue
+            if upstream_name == "stock_hsgt_hist_em":
+                setattr(ak_mod, upstream_name, cndc.wrap_southbound_em(target_fn, is_default=(target_name == "stock_hsgt_hist_em"), cfg=cfg))
+                continue
+            lpr_fallback = _wrap_lpr_df_compat(target_fn) if callable(target_fn) else None
+            setattr(ak_mod, upstream_name, cndc.wrap_lpr_em(lpr_fallback, is_default=(target_name in ("interest_rate_lpr_em", "macro_china_lpr")), cfg=cfg))
+            continue
         if target_fn is None:
             continue
-        if upstream_name == "macro_china_lpr":
-            setattr(ak_mod, upstream_name, _wrap_lpr_df_compat(target_fn))
-        elif upstream_name != target_name or upstream_name not in mod_dict:
+        if upstream_name != target_name or upstream_name not in mod_dict:
             setattr(ak_mod, upstream_name, target_fn)
 
 
@@ -889,6 +902,12 @@ def patch_akshare_and_tushare_compat() -> None:
                 from ia_desktop.sources.cn_index_fallback import reset_cn_index_fallback_state
 
                 reset_cn_index_fallback_state()
+            except Exception:
+                pass
+            try:
+                from ia_desktop.sources.cn_datacenter import reset_cn_datacenter_state
+
+                reset_cn_datacenter_state()
             except Exception:
                 pass
             if "akshare" in sys.modules:

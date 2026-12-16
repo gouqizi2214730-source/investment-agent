@@ -465,14 +465,19 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
 
         saved_orig = dict(compat._AKSHARE_ORIGINALS)
         compat._AKSHARE_ORIGINALS.clear()
-        from ia_desktop.sources import cn_index_fallback
+        from ia_desktop.sources import cn_datacenter, cn_index_fallback
         cn_index_fallback.reset_cn_index_fallback_state()
+        cn_datacenter.reset_cn_datacenter_state()
         try:
             compat.apply_akshare_compat(fake_ak, cfg={"CN_INDEX_SOURCE_ORDER": "em"})
             self.assertEqual(fake_ak.stock_zh_index_daily_em(symbol="sh000001"), "em:sh000001")
             self.assertEqual(fake_ak.stock_hk_index_daily_em(symbol="HSAHP"), "hk_em:HSAHP")
             self.assertEqual(fake_ak.stock_hk_index_daily_sina(symbol="HSAHP"), "hk_sina:HSAHP")
-            lpr_df = fake_ak.macro_china_lpr()
+            self.assertTrue(callable(getattr(fake_ak, "stock_margin_sse", None)))
+            self.assertTrue(callable(getattr(fake_ak, "stock_margin_szse", None)))
+            self.assertTrue(callable(getattr(fake_ak, "stock_hsgt_hist_em", None)))
+            with mock.patch.object(cn_datacenter, "fetch_lpr_fast_df", side_effect=OSError("offline test")):
+                lpr_df = fake_ak.macro_china_lpr()
             self.assertEqual(lpr_df["TRADE_DATE"], ["2026-11-20"])
             self.assertEqual(lpr_df["LPR1Y"], [3.0])
             self.assertEqual(lpr_df["LPR5Y"], [3.5])
@@ -483,6 +488,7 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
             self.assertEqual(fake_ak.stock_zh_index_daily_em(symbol="sh000001"), "tx:sh000001")
         finally:
             cn_index_fallback.reset_cn_index_fallback_state()
+            cn_datacenter.reset_cn_datacenter_state()
             compat._AKSHARE_ORIGINALS.clear()
             compat._AKSHARE_ORIGINALS.update(saved_orig)
 
@@ -641,9 +647,12 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
         self.assertEqual(cif.to_ths_index_code("sh000001"), "1A0001")
         self.assertEqual(cif.to_ths_index_code("sz399001"), "399001")
         self.assertEqual(cif.to_ths_index_code("sh000300"), "1B0300")
-        self.assertEqual(cif.DEFAULT_CN_INDEX_SOURCE_ORDER, "fuyao,ths,tx,em")
+        self.assertEqual(cif.DEFAULT_CN_INDEX_SOURCE_ORDER, "fuyao,ths,tx,em,sina")
         self.assertNotIn("ifind", cif.VALID_PROVIDERS)
+        self.assertIn("sina", cif.VALID_PROVIDERS)
         self.assertEqual(cif.parse_source_order("ifind,tx,ths"), ["tx", "ths"])
+        self.assertIsNone(cif._to_float("inf"))
+        self.assertIsNone(cif._to_float(float("nan")))
 
         # 2. 同花顺公开行情 JSONP parser (amount in CNY yuan)
         ths_jsonp = (
@@ -657,7 +666,7 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
         self.assertAlmostEqual(ths_rows[-1]["close"], 3652.71)
         self.assertAlmostEqual(ths_rows[-1]["amount"], 851880000000.0)  # 8518.8 亿元 = 8.5188e11 元
 
-        # 3. 腾讯证券 JSONP parser (amount in 万元 -> ×10000 -> 元)
+        # 3. 腾讯证券 JSONP + pure JSON + 6-col parser (amount in 万元 -> ×10000 -> 元)
         tx_jsonp = (
             'kline_dayqfq={"code":0,"data":{"sz399001":{"day":['
             '["2026-12-10","11200.0","11250.5","11300.0","11150.0","600000000",{},"1.5","92000000.0"]'
@@ -669,6 +678,17 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
         self.assertAlmostEqual(tx_rows[0]["close"], 11250.5)
         self.assertAlmostEqual(tx_rows[0]["amount"], 920000000000.0)  # 9200亿元 in 元
         self.assertAlmostEqual(tx_rows[0]["volume"], 60000000000.0)   # 手 -> 股
+
+        tx_pure_json = '{"code":0,"data":{"sh000001":{"day":[["2026-12-15","3615.5","3627.56","3642.4","3615.5","442483357"]]}}}'
+        tx6 = cif.parse_tencent_kline_payload(tx_pure_json, "sh000001")
+        self.assertEqual(len(tx6), 1)
+        self.assertEqual(tx6[0]["amount"], 0.0)
+
+        # 3b. 新浪财经 K线 parser & strict skip for sh000001/sz399001 (require_amount=True)
+        sina_rows = cif.parse_sina_kline_rows('[{"day":"2026-12-15","open":"2307.7","high":"2339.4","low":"2289.0","close":"2329.16","volume":"13808364244"}]')
+        self.assertEqual(len(sina_rows), 1)
+        self.assertAlmostEqual(sina_rows[0]["close"], 2329.16)
+        self.assertEqual(sina_rows[0]["amount"], 0.0)
 
         # 4. Router failover: EM push2 throttle trips circuit breaker once, switches to THS, and caches repeat queries
         cif.reset_cn_index_fallback_state()
@@ -708,26 +728,172 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
                 self.assertEqual(len(df2), 1)
                 self.assertEqual(em_calls, ["sh000001"])  # EM was NOT hammered again!
                 self.assertEqual(ths_calls, ["sh000001", "sz399001"])
+
+            # Sina is skipped (0 calls) for sh000001, but allowed for sz399006
+            cif.reset_cn_index_fallback_state()
+            sina_calls: list[str] = []
+            def _mock_sina(symbol, **kw):
+                sina_calls.append(symbol)
+                return pd.DataFrame([{"date": "2026-12-15", "open": 2307.7, "close": 2329.16, "high": 2339.4, "low": 2289.0, "volume": 1e10, "amount": 0.0}])
+            with mock.patch.object(cif, "fetch_from_sina_cn", side_effect=_mock_sina):
+                with self.assertRaises(RuntimeError):
+                    cif.fetch_cn_index_daily("sh000001", cfg={"CN_INDEX_SOURCE_ORDER": "sina"})
+                self.assertEqual(sina_calls, [])
+                df_cyb = cif.fetch_cn_index_daily("sz399006", cfg={"CN_INDEX_SOURCE_ORDER": "sina"})
+                self.assertAlmostEqual(float(df_cyb["close"].iloc[-1]), 2329.16)
+                self.assertEqual(sina_calls, ["sz399006"])
+
+            # Tencent dual-host mirror failover: proxy.finance.qq.com fails -> web.ifzq.gtimg.cn pure JSON (no _var)
+            tx_reqs: list[tuple[str, dict]] = []
+
+            class _FakeResp:
+                text = '{"code":0,"data":{"sz399001":{"day":[["2026-12-15","11200.0","11250.5","11300.0","11150.0","600000000",{},"1.5","92000000.0"]]}}}'
+
+                def raise_for_status(self):
+                    return None
+
+            class _FakeSess:
+                def get(self, url, params=None, headers=None, timeout=None):
+                    tx_reqs.append((url, dict(params or {})))
+                    if "proxy.finance.qq.com" in url:
+                        raise ConnectionError("primary reset")
+                    return _FakeResp()
+
+                def close(self):
+                    return None
+
+            with mock.patch.object(cif, "_direct_requests_session", return_value=_FakeSess()):
+                df_tx_m = cif.fetch_from_tencent_cn("sz399001", start_date="20260101", end_date="20261215", max_chunks=1)
+            self.assertEqual(len(tx_reqs), 2)
+            self.assertIn("proxy.finance.qq.com", tx_reqs[0][0])
+            self.assertIn("_var", tx_reqs[0][1])
+            self.assertIn("web.ifzq.gtimg.cn", tx_reqs[1][0])
+            self.assertNotIn("_var", tx_reqs[1][1])
+            self.assertAlmostEqual(float(df_tx_m["amount"].iloc[-1]), 920000000000.0)
+
+            # 5. cn_datacenter: SZSE margin unit fix (亿元->元), 10054 fallback, SSE-down aggregate (no double count), southbound & LPR fast paths
+            from ia_desktop.sources import cn_datacenter as cndc
+            cndc.reset_cn_datacenter_state()
+            try:
+                sz_yi = pd.DataFrame([{"融资余额": 10588.0, "融券余额": 120.5, "融券余量": 5000000.0}])
+                sz_yuan, scaled = cndc.normalize_szse_margin_df(sz_yi)
+                self.assertTrue(scaled)
+                self.assertAlmostEqual(float(sz_yuan["融资余额"].iloc[0]), 1.0588e12)
+                self.assertAlmostEqual(float(sz_yuan["融券余额"].iloc[0]), 1.205e10)
+                self.assertAlmostEqual(float(sz_yuan["融券余量"].iloc[0]), 5000000.0)  # share count untouched
+                _, scaled2 = cndc.normalize_szse_margin_df(sz_yuan)
+                self.assertFalse(scaled2)  # idempotent
+
+                lshj_payload = {"result": {"data": [{"DIM_DATE": "2026-12-15 00:00:00", "RZYE": 2201263855682, "RQYE": 29805059200}]}}
+                w_sse = cndc.wrap_margin_sse(lambda **kw: pd.DataFrame([{"信用交易日期": "20261215", "融资余额": 1.17e12, "融券余量金额": 1.5e10}]), fetcher=lambda u: lshj_payload)
+                w_szse = cndc.wrap_margin_szse(lambda **kw: (_ for _ in ()).throw(ConnectionResetError(10054, "reset")), fetcher=lambda u: lshj_payload)
+                sse_df = w_sse(start_date="20261201", end_date="20261216")
+                szse_df = w_szse(date="20261215")
+                tot_rz = float(sse_df["融资余额"].iloc[-1]) + float(szse_df["融资余额"].sum())
+                tot_rq = float(sse_df["融券余量金额"].iloc[-1]) + float(szse_df["融券余额"].sum())
+                self.assertAlmostEqual(tot_rz, 2201263855682.0)
+                self.assertAlmostEqual(tot_rq, 29805059200.0)
+
+                # Both exchanges down -> SSE returns aggregate, SZSE returns 0 (no double counting)
+                cndc.reset_cn_datacenter_state()
+                w_sse_down = cndc.wrap_margin_sse(lambda **kw: (_ for _ in ()).throw(OSError("blocked")), fetcher=lambda u: lshj_payload)
+                w_szse_down = cndc.wrap_margin_szse(lambda **kw: (_ for _ in ()).throw(AssertionError("should not call SZSE")), fetcher=lambda u: lshj_payload)
+                s_agg = w_sse_down()
+                z_zero = w_szse_down(date="20261215")
+                self.assertAlmostEqual(float(s_agg["融资余额"].iloc[-1]) + float(z_zero["融资余额"].sum()), 2201263855682.0)
+
+                sb_df = cndc.fetch_southbound_fast_df(fetcher=lambda u: {"result": {"data": [{"TRADE_DATE": "2026-12-15 00:00:00", "NET_DEAL_AMT": 10277.2}]}})
+                self.assertAlmostEqual(float(sb_df["当日成交净买额"].iloc[-1]) * 100.0, 10277.2)
+                lpr_df = cndc.fetch_lpr_fast_df(fetcher=lambda u: {"result": {"data": [{"TRADE_DATE": "2026-11-20 00:00:00", "LPR1Y": 3, "LPR5Y": 3.5}]}})
+                self.assertEqual((lpr_df["TRADE_DATE"].iloc[-1], float(lpr_df["LPR1Y"].iloc[-1])), ("2026-11-20", 3.0))
+            finally:
+                cndc.reset_cn_datacenter_state()
         finally:
             cif.reset_cn_index_fallback_state()
+
+    def test_cn_datacenter_and_sina_pure_parsers_offline(self):
+        from ia_desktop.sources import cn_datacenter as cndc
+        from ia_desktop.sources import cn_index_fallback as cif
+        from ia_desktop.sources import fuyao
+
+        # Strict finite-number guards reject booleans, NaN, and Infinity
+        for bad in (None, True, False, "", "--", "nan", "inf", "-inf", float("nan"), float("inf")):
+            self.assertIsNone(cndc._finite_float(bad))
+            self.assertIsNone(cif._to_float(bad))
+            self.assertIsNone(fuyao._to_float(bad))
+
+        # URL builders
+        dc_url = cndc.build_datacenter_url("RPT_MUTUAL_DEAL_HISTORY", filter_expr='(MUTUAL_TYPE="006")', sort_column="TRADE_DATE", page_size=30)
+        self.assertIn("reportName=RPT_MUTUAL_DEAL_HISTORY", dc_url)
+        self.assertIn("pageSize=30", dc_url)
+        sina_url = cif.build_sina_kline_url("399006.SZ", count=9999)
+        self.assertIn("symbol=sz399006", sina_url)
+        self.assertIn("datalen=2500", sina_url)
+
+        # Pure parsers & RPTA_RZRQ_LSHJ -> RPTA_WEB_MARGIN_DAILYTRADE (CSFC 亿元 -> 元) failover
+        daily_payload = {"result": {"data": [
+            {"STATISTICS_DATE": "2026-12-15 00:00:00", "FIN_BALANCE": 22012.51, "LOAN_BALANCE": 298.14},
+            {"STATISTICS_DATE": "2026-12-14 00:00:00", "FIN_BALANCE": "nan", "LOAN_BALANCE": 1.0},
+        ]}}
+        daily_rows = cndc.parse_margin_dailytrade_rows(daily_payload)
+        self.assertEqual(len(daily_rows), 1)
+        self.assertAlmostEqual(daily_rows[0]["rzye"], 22012.51e8)
+        self.assertAlmostEqual(daily_rows[0]["rqye"], 298.14e8)
+
+        seen_reports: list[str] = []
+
+        def _csfc_fallback(url: str):
+            seen_reports.append(url)
+            if "RPTA_RZRQ_LSHJ" in url:
+                raise ConnectionError("primary down")
+            return daily_payload
+
+        totals = cndc.fetch_market_margin_totals(fetcher=_csfc_fallback)
+        self.assertEqual(len(seen_reports), 2)
+        self.assertEqual(totals["20261215"]["report"], "RPTA_WEB_MARGIN_DAILYTRADE")
+        self.assertAlmostEqual(totals["20261215"]["rzrqye"], 22310.65e8)
+
+        # Wrapper fallbacks & non-southbound pass-through (zero pandas required)
+        w_sb = cndc.wrap_southbound_em(lambda symbol="": f"orig:{symbol}", fetcher=lambda u: (_ for _ in ()).throw(AssertionError("unexpected fetch")))
+        self.assertEqual(w_sb(symbol="北向资金"), "orig:北向资金")
+        with mock.patch.object(cndc, "fetch_southbound_fast_df", side_effect=OSError("down")):
+            self.assertEqual(w_sb(symbol="南向资金"), "orig:南向资金")
+        w_lpr = cndc.wrap_lpr_em(lambda: "orig:lpr")
+        with mock.patch.object(cndc, "fetch_lpr_fast_df", side_effect=OSError("down")):
+            self.assertEqual(w_lpr(), "orig:lpr")
+
+        # Pure-JSON Tencent 11-col & 6-col, Sina rows, Asia/Shanghai TZ window, and proxy guard
+        tx11 = cif.parse_tencent_kline_payload('{"code":0,"data":{"sh000001":{"day":[["2026-12-15","3615","3627","3642","3615","100",{},"1.0","85000"]]}}}', "sh000001")
+        self.assertAlmostEqual(tx11[0]["amount"], 850000000.0)
+        self.assertEqual(cif.parse_sina_kline_rows('[{"day":"2026-12-15","close":"2329.16","volume":"100"},{"day":"2026-12-16","close":"nan"}]')[0]["amount"], 0.0)
+        s_ymd, e_ymd = cif._resolve_date_window()
+        self.assertEqual((len(s_ymd), len(e_ymd)), (8, 8))
+        self.assertEqual(cif.SHANGHAI_TZ.utcoffset(None).total_seconds(), 8 * 3600)
+        self.assertEqual(len(cndc.parse_lpr_rate_rows({"result": {"data": [{"TRADE_DATE": "2026-11-20", "LPR1Y": 3, "LPR5Y": 3.5}, {"TRADE_DATE": "2026-10-20"}]}})), 1)
+        self.assertTrue(core_config.is_misconfigured_proxy_url("https://money.finance.sina.com.cn"))
+        self.assertTrue(core_config.is_misconfigured_proxy_url("https://datacenter-web.eastmoney.com"))
 
     def test_sources_page_token_clearing_and_ths_endpoints_exposed(self):
         import ast
         from ia_desktop.sources import endpoints, tester
         from ia_desktop.ui.bridge import parse_endpoint_test_result
 
-        self.assertGreaterEqual(len(endpoints.ENDPOINT_CATALOG), 50)
+        self.assertGreaterEqual(len(endpoints.ENDPOINT_CATALOG), 52)
         for key in (
             "CN_INDEX_SOURCE_ORDER",
             "EP_FUYAO_BASE",
             "FUYAO_API_KEY",
             "EP_THS_PUBLIC_LINE_BASE",
             "EP_TENCENT_CN_KLINE",
+            "EP_SINA_CN_KLINE",
+            "EP_EM_DATACENTER_BASE",
         ):
             self.assertIn(key, endpoints.ENDPOINT_BY_ID)
         for removed_key in ("EP_THS_IFIND_BASE", "THS_IFIND_REFRESH_TOKEN", "THS_IFIND_ACCESS_TOKEN"):
             self.assertNotIn(removed_key, endpoints.ENDPOINT_BY_ID)
         self.assertNotIn("ths_ifind", tester.ALL_TEST_SOURCE_IDS)
+        self.assertIn("sina_cn", tester.ALL_TEST_SOURCE_IDS)
+        self.assertIn("em_datacenter", tester.ALL_TEST_SOURCE_IDS)
         for clear_key in ("TUSHARE_TOKEN", "FUYAO_API_KEY"):
             self.assertIn(clear_key, core_config._CLEARABLE_KEYS)
 
@@ -909,19 +1075,22 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
                     },
                 )
                 loaded_102 = core_config.load_data_source_config()
-                self.assertEqual(loaded_102["CN_INDEX_SOURCE_ORDER"], "fuyao,ths,tx,em")
+                self.assertEqual(loaded_102["CN_INDEX_SOURCE_ORDER"], "fuyao,ths,tx,em,sina")
                 self.assertNotIn("EP_THS_IFIND_BASE", loaded_102)
                 self.assertNotIn("THS_IFIND_REFRESH_TOKEN", loaded_102)
                 self.assertNotIn("THS_IFIND_REFRESH_TOKEN", os.environ)
 
                 core_storage.atomic_write_json(core_config.CONFIG_FILE, {"CN_INDEX_SOURCE_ORDER": "fuyao,ifind,ths,tx,em"})
-                self.assertEqual(core_config.load_data_source_config()["CN_INDEX_SOURCE_ORDER"], "fuyao,ths,tx,em")
+                self.assertEqual(core_config.load_data_source_config()["CN_INDEX_SOURCE_ORDER"], "fuyao,ths,tx,em,sina")
+
+                core_storage.atomic_write_json(core_config.CONFIG_FILE, {"CN_INDEX_SOURCE_ORDER": "fuyao,ths,tx,em"})
+                self.assertEqual(core_config.load_data_source_config()["CN_INDEX_SOURCE_ORDER"], "fuyao,ths,tx,em,sina")
 
                 core_storage.atomic_write_json(core_config.CONFIG_FILE, {"CN_INDEX_SOURCE_ORDER": "ifind,tx,ths,fuyao,em"})
                 self.assertEqual(core_config.load_data_source_config()["CN_INDEX_SOURCE_ORDER"], "tx,ths,fuyao,em")
 
                 core_storage.atomic_write_json(core_config.CONFIG_FILE, {"CN_INDEX_SOURCE_ORDER": "ifind"})
-                self.assertEqual(core_config.load_data_source_config()["CN_INDEX_SOURCE_ORDER"], "fuyao,ths,tx,em")
+                self.assertEqual(core_config.load_data_source_config()["CN_INDEX_SOURCE_ORDER"], "fuyao,ths,tx,em,sina")
 
                 core_config.save_data_source_config({"CN_INDEX_SOURCE_ORDER": "tx,ths,em", "FUYAO_API_KEY": "fy-123"})
                 self.assertEqual(core_config.load_data_source_config()["CN_INDEX_SOURCE_ORDER"], "tx,ths,em")

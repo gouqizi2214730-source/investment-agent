@@ -15,7 +15,7 @@ from ia_desktop.sources.parsers import compact_errors, parse_fred_csv
 ALL_TEST_SOURCE_IDS: tuple[str, ...] = (
     "hkma", "boj", "boj_estat", "fed", "fred", "ecb", "eurostat",
     "bis", "imf", "worldbank", "akshare", "fuyao", "ths_public",
-    "tencent_cn", "tushare", "yfinance", "finnhub", "alphavantage",
+    "tencent_cn", "sina_cn", "em_datacenter", "tushare", "yfinance", "finnhub", "alphavantage",
 )
 
 
@@ -157,6 +157,16 @@ def test_data_source(source_id: str) -> dict[str, Any]:
         from ia_desktop.sources.cn_index_fallback import test_tencent_cn_index
 
         return test_tencent_cn_index(cfg)
+
+    if source_id == "sina_cn":
+        from ia_desktop.sources.cn_index_fallback import test_sina_cn_index
+
+        return test_sina_cn_index(cfg)
+
+    if source_id == "em_datacenter":
+        from ia_desktop.sources.cn_datacenter import test_em_datacenter
+
+        return test_em_datacenter(cfg)
 
     if source_id == "cn_index_order":
         from ia_desktop.sources.cn_index_fallback import parse_source_order

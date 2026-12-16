@@ -11,6 +11,7 @@ Follows the official ``llms-full.txt`` contract:
 """
 from __future__ import annotations
 
+import math
 import os
 import time
 from datetime import datetime, timedelta, timezone
@@ -63,13 +64,14 @@ def _cfg_value(key: str, default: str = "", cfg: dict[str, Any] | None = None) -
 
 
 def _to_float(val: Any) -> float | None:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return None
     s = str(val).strip()
-    if not s or s in ("--", "None", "null", "nan", "NaN"):
+    if not s or s.lower() in ("--", "none", "null", "nan", "inf", "-inf"):
         return None
     try:
-        return float(s)
+        out = float(s)
+        return out if math.isfinite(out) else None
     except ValueError:
         return None
 

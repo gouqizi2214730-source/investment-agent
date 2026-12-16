@@ -160,10 +160,10 @@ ENDPOINT_CATALOG: tuple[EndpointSpec, ...] = (
         group="中国直连与终端",
         name="A股指数与成交额多源容灾顺序",
         kind="switch",
-        default_value="fuyao,ths,tx,em",
+        default_value="fuyao,ths,tx,em,sina",
         upstream_target="",
         used_by="china_market_collector.py",
-        note="逗号分隔优先级：fuyao(同花顺扶摇API) / ths(同花顺公开) / tx(腾讯证券) / em(东财AkShare)；任一源限流自动熔断切下一个",
+        note="逗号分隔优先级：fuyao(同花顺扶摇API) / ths(同花顺公开) / tx(腾讯证券双域名) / em(东财AkShare) / sina(新浪10年日K，不含成交额自动跳过上证/深证成指)",
         test_source_id="cn_index_order",
     ),
     EndpointSpec(
@@ -207,8 +207,30 @@ ENDPOINT_CATALOG: tuple[EndpointSpec, ...] = (
         default_value="https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get",
         upstream_target="https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get",
         used_by="china_market_collector.py",
-        note="免费境内直连 A股指数日K与成交额(自动万元→元换算)，作为同花顺/东财双保险备源",
+        note="免费境内直连 A股指数日K与成交额(自动万元→元换算)，主域名失败时自动切换 web.ifzq.gtimg.cn 纯 JSON 镜像",
         test_source_id="tencent_cn",
+    ),
+    EndpointSpec(
+        id="EP_SINA_CN_KLINE",
+        group="中国直连与终端",
+        name="新浪财经 A股指数日K兜底接口 (免Token·无成交额)",
+        kind="url",
+        default_value="https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData",
+        upstream_target="https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData",
+        used_by="china_market_collector.py",
+        note="单次请求可拉近10年(2500根)日K，不含成交额(amount)，路由器仅用于创业板/沪深300/中证500/中证1000，绝不伪造上证/深证成交额",
+        test_source_id="sina_cn",
+    ),
+    EndpointSpec(
+        id="EP_EM_DATACENTER_BASE",
+        group="中国直连与终端",
+        name="东方财富数据中心 JSON 接口 (两融容灾 / 南向与LPR极速通道)",
+        kind="url",
+        default_value="https://datacenter-web.eastmoney.com/api/data/v1/get",
+        upstream_target="https://datacenter-web.eastmoney.com/api/data/v1/get",
+        used_by="china_market_collector.py",
+        note="免密钥直连 datacenter-web（绕开 push2 限流与深交所 10054 断连）：提供两融全市场汇总备源(RPTA_RZRQ_LSHJ / 中证金融)、南向与 LPR 单页极速拉取",
+        test_source_id="em_datacenter",
     ),
     EndpointSpec(
         id="TUSHARE_TOKEN",
@@ -659,17 +681,32 @@ def test_single_endpoint(endpoint_id: str, value_override: str | None = None) ->
     cfg = load_data_source_config()
     val = value_override.strip() if value_override is not None else _effective_value(spec, cfg)
 
-    if spec.test_source_id == "fuyao":
-        from ia_desktop.sources.fuyao import test_fuyao
-
+    if spec.test_source_id in ("fuyao", "ths_public", "tencent_cn", "sina_cn", "em_datacenter"):
         eff_cfg = dict(cfg)
         if value_override is not None:
             eff_cfg[spec.id] = val
-        return test_fuyao(eff_cfg)
+        if spec.test_source_id == "fuyao":
+            from ia_desktop.sources.fuyao import test_fuyao
+
+            return test_fuyao(eff_cfg)
+        if spec.test_source_id == "ths_public":
+            from ia_desktop.sources.cn_index_fallback import test_ths_public
+
+            return test_ths_public(eff_cfg)
+        if spec.test_source_id == "tencent_cn":
+            from ia_desktop.sources.cn_index_fallback import test_tencent_cn_index
+
+            return test_tencent_cn_index(eff_cfg)
+        if spec.test_source_id == "sina_cn":
+            from ia_desktop.sources.cn_index_fallback import test_sina_cn_index
+
+            return test_sina_cn_index(eff_cfg)
+        from ia_desktop.sources.cn_datacenter import test_em_datacenter
+
+        return test_em_datacenter(eff_cfg)
 
     if spec.test_source_id and (
         spec.kind in ("secret", "proxy", "switch")
-        or spec.test_source_id in ("ths_public", "tencent_cn")
         or val == spec.default_value
     ):
         from ia_desktop.sources.tester import test_data_source
