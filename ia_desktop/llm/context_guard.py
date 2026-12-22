@@ -124,6 +124,8 @@ _COMPACT_OUTPUT_REQUIREMENTS: str = (
     "### 五、研究性解释（主解释+竞争性解释，显式标注【事实】/【推断】/【假设】）\n"
     "### 六、后续观察（跟踪变量/事件与关键阈值）\n"
     "### 七、数据与来源说明（研究时点、各通道状态、缺口清单）\n"
+    "书写规范：现值写在前、前值括号注明（例：失业率4.0%（前值4.1%）），勿以「从X降至Y」句式让前值抢先；"
+    "A股成交额须标注口径（沪深两市/沪市/深市）；全文控制在约5000字以内，优先写完七节再展开细节。\n"
 )
 
 _TRUNC_NOTE_GENERIC: str = "\n\n... [因模型上下文窗口受限，中间部分内容已省略] ...\n\n"
@@ -380,7 +382,7 @@ def compute_output_reserve(context_limit: int, requested_max_tokens: int | None 
     elif context_limit <= 10240:
         reserve = min(2400, max(1600, int(context_limit * 0.28)))
     elif context_limit <= 20480:
-        reserve = min(4096, max(2560, int(context_limit * 0.25)))
+        reserve = min(5120, max(2560, int(context_limit * 0.32)))
     else:
         reserve = min(8192, max(4096, int(context_limit * 0.22)))
     if requested_max_tokens is not None and requested_max_tokens > 0:
@@ -807,7 +809,7 @@ def _compact_weekly_report_user_prompt(
 
     if dropped:
         summary = "、".join(dropped[:6]) + (f"等{len(dropped)}项" if len(dropped) > 6 else "")
-        footer = f"\n\n> [上下文自适应提示] 模型窗口受限，已在内存中省略: {summary}。请仅基于保留数据作答，勿凭记忆补全被省略内容。\n"
+        footer = f"\n\n> [上下文自适应提示] 模型窗口受限，已在内存中省略: {summary}。请仅基于保留数据作答，勿凭记忆补全被省略内容；现值在前、前值括号注明，A股成交额标注沪深两市/沪市/深市，全文约5000字以内。\n"
         text = text.rstrip("\n") + footer
     return text, tier, dropped
 
@@ -995,7 +997,7 @@ _VALUE_REJECTION_MARKERS: tuple[str, ...] = (
 )
 _REASONING_EXHAUSTED_KEYS: set[tuple[str, str]] = set()
 _REASONING_TEMPLATE_DISABLE_KEYS: set[tuple[str, str]] = set()
-_TIGHT_LOCAL_MAX_TOKENS: int = 4096
+_TIGHT_LOCAL_MAX_TOKENS: int = 5120
 
 
 def reset_reasoning_guard_state() -> None:
@@ -1426,7 +1428,7 @@ def run_openai_create_with_guard(
                 kwargs["max_tokens"] = clamped_max
                 max_changed = True
 
-            # On local endpoints compacted into a tight output budget (<=4096), some GGUF models
+            # On local endpoints compacted into a tight output budget (<=5120), some GGUF models
             # (e.g. Qwen/Hermes in LM Studio) silently map unsupported 'low' -> 'on' and burn
             # the entire budget in reasoning_content. Switch 'low' -> 'none' (canonical OpenAI
             # /v1/chat/completions wire value; literal 'off' is rejected with HTTP 400 by LM Studio).

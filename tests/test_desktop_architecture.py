@@ -1595,6 +1595,63 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
         wf = (ROOT / ".github/workflows/release-exe.yml").read_text(encoding="utf-8")
         self.assertIn("--collect-all py_mini_racer", wf)
 
+    def test_gate_b_prior_context_filter_cn_cpi_fallback_timeouts_and_reserve(self):
+        import re as _re
+        import types
+
+        from ia_desktop.core import validator_compat as vc
+        from ia_desktop.llm import context_guard as cg
+        from ia_desktop.sources import cn_macro
+        from ia_desktop.sources.pipeline import DEFAULT_WEEKLY_STEPS
+
+        prev_re = _re.compile(r"上周|前值|前期|从")
+
+        def _ind_values(text, spec):
+            out = []
+            for m in _re.finditer(spec["alias"], text):
+                win = text[m.end():m.end() + 40]
+                for nm in _re.finditer(r"[0-9]+\.[0-9]+", win):
+                    out.append((float(nm.group()), bool(prev_re.search(win[max(0, nm.start() - 12):nm.start()])), False))
+            return out
+
+        fake = types.SimpleNamespace(
+            REPORT_CHECKS=[("失业率", r"失业率", r"UNRATE", 0, True, "UNRATE")],
+            INDICATOR_SPECS=[{"id": "UNRATE", "alias": "失业率", "cur": "u.value", "prev": "u.prev_value", "tol": 0.05}],
+            _indicator_report_values=_ind_values,
+        )
+        anchors = {"u.value": {"value": 4.0}, "u.prev_value": {"value": 4.1}}
+        err41 = "❌ 失业率: 报告=4.1, 锚点=4.0(u.value) (偏差2.50% > 容差0%)"
+        err43 = "❌ 失业率: 报告=4.3, 锚点=4.0(u.value) (偏差7.50% > 容差0%)"
+        prev_cur = "🚨 前值当现值 [UNRATE]: 报告引用4.1%为上周前值4.1"
+        with mock.patch("builtins.print"):
+            self.assertEqual(vc.filter_prior_context_false_positives(fake, "失业率从4.1%降至4.0%。", anchors, [err41]), [])
+            kept = vc.filter_prior_context_false_positives(fake, "失业率4.1%。", anchors, [err41, prev_cur])
+            self.assertEqual(kept, [err41, prev_cur])
+            self.assertEqual(vc.filter_prior_context_false_positives(fake, "失业率从4.3%。", anchors, [err43]), [err43])
+
+        payload = {"result": {"data": [
+            {"REPORT_DATE": "2026-11-01 00:00:00", "NATIONAL_SAME": 0.6},
+            {"REPORT_DATE": "2026-10-01 00:00:00", "NATIONAL_SAME": 0.7},
+            {"REPORT_DATE": "bad", "NATIONAL_SAME": 1.0},
+            {"REPORT_DATE": "2026-09-01 00:00:00", "NATIONAL_SAME": None},
+        ]}}
+        self.assertEqual(cn_macro.parse_cn_monthly_rows(payload, "NATIONAL_SAME", "nt_yoy"),
+                         [{"month": "202610", "nt_yoy": 0.7}, {"month": "202611", "nt_yoy": 0.6}])
+        self.assertIsNone(cn_macro.tushare_monthly_fallback("index_daily"))
+        with mock.patch.dict(cn_macro._RELABEL_KEYS, {"cpi_yoy": "RPT_ECONOMY_CPI"}, clear=True):
+            data = {"macro": {"cpi_yoy": {"value": 0.6, "source": "tushare_pro"}, "ppi_yoy": {"value": 5.3, "source": "tushare_pro"}}}
+            self.assertEqual(cn_macro.relabel_macro_sources(data), ["cpi_yoy"])
+            self.assertEqual(data["macro"]["cpi_yoy"]["source"], "em_datacenter")
+            self.assertEqual(data["macro"]["ppi_yoy"]["source"], "tushare_pro")
+
+        timeouts = {s.script: s.timeout_sec for s in DEFAULT_WEEKLY_STEPS}
+        for script in ("japan_rate_collector.py", "jp_market_collector.py", "ea_market_collector.py", "shiller_collector.py"):
+            self.assertGreaterEqual(timeouts[script], 180.0)
+        self.assertEqual(cg.compute_output_reserve(16384), 5120)
+        self.assertEqual(cg._TIGHT_LOCAL_MAX_TOKENS, 5120)
+        self.assertIn("前值", cg._COMPACT_OUTPUT_REQUIREMENTS)
+        self.assertIn("沪深两市", cg._COMPACT_OUTPUT_REQUIREMENTS)
+
     def test_format_cli_output_formats_ia_cli_envelope_and_preserves_plain_text(self):
         from ia_desktop.ui.bridge import format_cli_output
 

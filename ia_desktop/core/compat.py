@@ -682,11 +682,24 @@ def apply_akshare_compat(ak_mod: Any, cfg: dict[str, Any] | None = None) -> None
             setattr(ak_mod, upstream_name, target_fn)
 
 
+def _tushare_monthly_fallback(api_name: str) -> Any:
+    """EM ``datacenter-web`` CPI/PPI YoY when Tushare is unavailable (``None`` for other APIs/failures)."""
+    try:
+        from ia_desktop.sources.cn_macro import tushare_monthly_fallback
+
+        return tushare_monthly_fallback(api_name)
+    except Exception:
+        return None
+
+
 class _DisabledTushareClient:
     """Fast-fail stub client used when the user explicitly cleared ``TUSHARE_TOKEN`` (blocks stale ``~/tk.csv``)."""
 
     def query(self, api_name: str, fields: str = "", **kwargs: Any) -> Any:
         del fields, kwargs
+        fb = _tushare_monthly_fallback(api_name)
+        if fb is not None:
+            return fb
         raise RuntimeError(f"Tushare Token 已清空（跳过 {api_name}，直转同花顺/腾讯/东财多源免费通道）")
 
     def __getattr__(self, api_name: str) -> Any:
@@ -709,6 +722,9 @@ def apply_tushare_compat(ts_mod: Any) -> None:
         def _guarded_query(api_name: str, fields: str = "", **kwargs: Any) -> Any:
             global _TUSHARE_AUTH_FAILED, _TUSHARE_INDEX_DAILY_DISABLED
             if _TUSHARE_AUTH_FAILED:
+                fb = _tushare_monthly_fallback(api_name)
+                if fb is not None:
+                    return fb
                 raise RuntimeError("Tushare token 无效或已清空（已熔断，跳过重复请求直转同花顺/腾讯/东财源）")
             if _TUSHARE_INDEX_DAILY_DISABLED and api_name == "index_daily":
                 raise RuntimeError("Tushare index_daily 配额/频率已达上限（已熔断，直转同花顺/腾讯/东财源）")
@@ -721,6 +737,9 @@ def apply_tushare_compat(ts_mod: Any) -> None:
                     _TUSHARE_AUTH_FAILED = True
                 elif api_name == "index_daily" and any(m in msg for m in _TUSHARE_PERM_FAIL_MARKERS):
                     _TUSHARE_INDEX_DAILY_DISABLED = True
+                fb = _tushare_monthly_fallback(api_name) if _TUSHARE_AUTH_FAILED else None
+                if fb is not None:
+                    return fb
                 raise
 
         setattr(_guarded_query, "_ia_ts_query_patched", True)
@@ -876,6 +895,12 @@ def apply_yfinance_compat(yf_mod: Any) -> None:
         pass
 
 
+def _apply_data_validator_compat(mod: Any) -> None:
+    from ia_desktop.core.validator_compat import apply_data_validator_compat
+
+    apply_data_validator_compat(mod)
+
+
 def patch_akshare_and_tushare_compat() -> None:
     """Install lazy post-import hooks for ``akshare``, ``tushare``, ``openai``, and ``yfinance``."""
     hooks = {
@@ -884,6 +909,7 @@ def patch_akshare_and_tushare_compat() -> None:
         "openai": apply_openai_compat,
         "openai.resources.chat.completions.completions": apply_openai_compat,
         "yfinance": apply_yfinance_compat,
+        "data_validator": _apply_data_validator_compat,
     }
     for mod_name, hook in hooks.items():
         if mod_name in sys.modules:
