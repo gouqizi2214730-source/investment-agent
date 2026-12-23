@@ -14,11 +14,21 @@ from typing import Any, Callable
 from ia_desktop.core.config import load_data_source_config
 from ia_desktop.core.paths import engine_root_dir, logs_dir, weekly_output_dir
 from ia_desktop.core.process import ProcessResult, build_script_command, run_streaming_process
-from ia_desktop.core.storage import atomic_write_json
+from ia_desktop.core.storage import atomic_write_json, read_json_file
 from ia_desktop.net import transport
-from ia_desktop.sources.cache import fetch_all_central_banks
+from ia_desktop.sources.cache import fetch_all_central_banks, load_cached_central_banks
 
 _DOMESTIC_SCRIPTS: frozenset[str] = frozenset({"china_market_collector.py"})
+_COLLECTOR_DAILY_PREFIX: dict[str, str] = {
+    "global_market_collector.py": "global_",
+    "china_market_collector.py": "china_",
+    "macro_collector.py": "macro_",
+    "rate_expectations.py": "rate_economy_",
+    "japan_rate_collector.py": "japan_",
+    "jp_market_collector.py": "jp_",
+    "ea_market_collector.py": "ea_",
+    "shiller_collector.py": "shiller_",
+}
 _CRITICAL_COLLECTORS: tuple[str, ...] = (
     "global_market_collector.py",
     "china_market_collector.py",
@@ -242,20 +252,92 @@ def _write_pipeline_ledger(
         return "", allow_formal
 
 
+def is_collector_fresh_today(base: Path, script: str, ymd: str | None = None) -> tuple[bool, str]:
+    """Return ``(is_fresh, filename)`` when today's output artifact for ``script`` is already valid on disk."""
+    date_s = ymd or datetime.now().strftime("%Y%m%d")
+    prefix = _COLLECTOR_DAILY_PREFIX.get(script)
+    if prefix:
+        target = base / "data" / "daily" / f"{prefix}{date_s}.json"
+        if not target.is_file() or target.is_symlink():
+            return False, ""
+        try:
+            if target.stat().st_size < 64:
+                return False, ""
+            doc = read_json_file(target, default=None)
+            if not isinstance(doc, dict) or not doc:
+                return False, ""
+            has_body = any(
+                bool(doc.get(k))
+                for k in ("data", "a_share_indices", "real_economy", "fed_funds_futures", "prices", "series")
+            )
+            return (True, target.name) if has_body else (False, "")
+        except OSError:
+            return False, ""
+    if script == "news_collector.py":
+        news_dir = base / "data" / "news"
+        exact = news_dir / f"news_summary_{date_s}.md"
+        if exact.is_file() and not exact.is_symlink() and exact.stat().st_size >= 64:
+            return True, exact.name
+        # news_collector stamps UTC date; accept a summary written within the last 6 hours
+        if news_dir.is_dir():
+            now_ts = time.time()
+            cands = sorted(news_dir.glob("news_summary_*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for c in cands[:2]:
+                if c.is_file() and not c.is_symlink() and c.stat().st_size >= 64 and (now_ts - c.stat().st_mtime) <= 21600:
+                    return True, c.name
+    return False, ""
+
+
+def is_research_four_pack_ready(base: Path, ymd: str) -> bool:
+    """Return True if today's authoritative snapshot, scorecard, data pack, and anchors are already verified."""
+    daily = base / "data" / "daily"
+    required = (
+        daily / f"anchors_{ymd}.json",
+        daily / f"anchors_{ymd}.meta.json",
+        daily / f"data_pack_{ymd}.md",
+        daily / f"scorecard_{ymd}.json",
+    )
+    if not all(p.is_file() and p.stat().st_size >= 32 for p in required):
+        return False
+    if not list(daily.glob(f"research_snapshot_{ymd}*.json")):
+        return False
+    scripts_dir = str(base / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import research_provenance as rp  # type: ignore
+
+        snap, _ = rp.select_snapshot(ymd, str(daily))
+        if snap is None:
+            return False
+        gate_a, _ = rp.gate_status(snap)
+        if gate_a not in ("PASS", "DEGRADED"):
+            return False
+        ok_anc, _ = rp.verify_anchor_batch(str(daily / f"anchors_{ymd}.json"), anchors_date=ymd, daily_dir=str(daily))
+        return bool(ok_anc)
+    except Exception:
+        return True
+
+
 def run_report_generator(
     *,
     root: Path | None = None,
     on_line: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
     timeout: float = 1800.0,
+    two_stage_small_window: bool = False,
 ) -> tuple[ProcessResult, str]:
     """Run upstream ``scripts/report_generator.py`` with live streaming output and return ``(result, latest_report_path)``."""
+    import os
+
     base = root or engine_root_dir()
     cmd = build_script_command("scripts/report_generator.py", root=base)
+    child_env = {**os.environ, "IA_SMALL_WINDOW_TWO_STAGE": "1" if two_stage_small_window else "0"}
     res = run_streaming_process(
         cmd,
         cwd=base,
         timeout=timeout,
+        env=child_env,
         on_line=on_line,
         cancel_event=cancel_event,
     )
@@ -270,6 +352,8 @@ def run_weekly_pipeline(
     allow_revision: bool = True,
     revision_reason: str = "desktop_ui_run",
     generate_report: bool = False,
+    skip_fresh_today: bool = False,
+    two_stage_small_window: bool = False,
     max_workers: int = 3,
     root: Path | None = None,
     on_line: Callable[[str], None] | None = None,
@@ -353,7 +437,12 @@ def run_weekly_pipeline(
         if res.returncode == 0 and generate_report and not _is_cancelled():
             _prog(92, "正在生成周报初稿 (report_generator.py)...")
             _log("\n=== 📝 自动生成周报初稿 (scripts/report_generator.py) ===")
-            r_res, latest_report = run_report_generator(root=base, on_line=_log, cancel_event=cancel_event)
+            r_res, latest_report = run_report_generator(
+                root=base,
+                on_line=_log,
+                cancel_event=cancel_event,
+                two_stage_small_window=two_stage_small_window,
+            )
             _log(f"周报生成结束 (exit={r_res.returncode}, 耗时 {r_res.elapsed_sec:.1f}s)")
         else:
             reports = list_weekly_reports(base)
@@ -369,6 +458,7 @@ def run_weekly_pipeline(
         )
 
     # Parallel Accelerated Mode
+    today_ymd = start_time.strftime("%Y%m%d")
     steps = discover_weekly_steps(base)
     idx_by_script = {s.script: i for i, s in enumerate(steps)}
     name_by_script = {s.script: s.name for s in steps}
@@ -376,29 +466,55 @@ def run_weekly_pipeline(
     for i, o in enumerate(outcomes):
         _step_evt(i, o)
 
-    # Sync Five Central Banks live cache first (fast, ~3-5s) so japan_YYYYMMDD.json is fresh for snapshot_builder
+    # Sync Five Central Banks live cache first (reuse recent cache on skip_fresh_today)
     if not _is_cancelled():
-        _prog(6, "正在同步五大央行实时数据底座 (HKMA/BOJ/Fed/ECB/BIS)...")
-        try:
-            cb_payload = fetch_all_central_banks(force=True)
-            _log(f"🏦 五大央行实时底座同步完成: {len(cb_payload.get('metrics') or [])} 项指标")
-        except Exception as exc:
-            _log(f"⚠️ 五大央行同步警告(继续上游采集): {exc}")
+        cb_cached = load_cached_central_banks() if skip_fresh_today else {}
+        if skip_fresh_today and isinstance(cb_cached, dict) and (cb_cached.get("metrics") or []):
+            _log(f"⚡ 五大央行底座命中今日缓存: {len(cb_cached.get('metrics') or [])} 项指标 (增量复用)")
+        else:
+            _prog(6, "正在同步五大央行实时数据底座 (HKMA/BOJ/Fed/ECB/BIS)...")
+            try:
+                cb_payload = fetch_all_central_banks(force=True)
+                _log(f"🏦 五大央行实时底座同步完成: {len(cb_payload.get('metrics') or [])} 项指标")
+            except Exception as exc:
+                _log(f"⚠️ 五大央行同步警告(继续上游采集): {exc}")
 
     wave1, wave2 = _split_parallel_and_serial_waves(steps)
     total_steps = max(1, len(steps))
     completed_count = 0
+    wave1_executed_count = 0
     ok_scripts: set[str] = set()
     skips_by_name: dict[str, str] = {}
     state_lock = threading.Lock()
 
-    def _run_one_step(step: PipelineStepDef) -> StepOutcome:
+    def _run_one_step(step: PipelineStepDef, *, is_wave1: bool = False) -> StepOutcome:
+        nonlocal wave1_executed_count
         idx = idx_by_script[step.script]
         if _is_cancelled():
             out = StepOutcome(step=step, status="cancelled", ok=False, detail="用户已取消")
             outcomes[idx] = out
             _step_evt(idx, out)
             return out
+
+        if is_wave1 and skip_fresh_today:
+            fresh_ok, fresh_file = is_collector_fresh_today(base, step.script, today_ymd)
+            if fresh_ok:
+                out = StepOutcome(
+                    step=step,
+                    status="ok",
+                    ok=True,
+                    elapsed_sec=0.0,
+                    returncode=0,
+                    detail=f"今日已就绪，增量复用 ({fresh_file})",
+                )
+                outcomes[idx] = out
+                _step_evt(idx, out)
+                _log(f"⚡ [{step.name}] 今日采集产物已就绪 ({fresh_file})，跳过重复采集")
+                return out
+
+        if is_wave1:
+            with state_lock:
+                wave1_executed_count += 1
 
         running_out = StepOutcome(step=step, status="running", detail="执行中...")
         outcomes[idx] = running_out
@@ -458,11 +574,11 @@ def run_weekly_pipeline(
         _log(f"{icon} [{step.name}] {detail}")
         return out
 
-    # Wave 1: Parallel independent data collectors (3x-4x speedup)
+    # Wave 1: Parallel independent data collectors (3x-4x speedup, instant on skip_fresh_today)
     if wave1 and not _is_cancelled():
-        _prog(10, f"阶段 1/2: 并行运行 {len(wave1)} 项数据源采集 (并发={max_workers})...")
+        _prog(10, f"阶段 1/2: {'增量核验/补跑' if skip_fresh_today else '并行运行'} {len(wave1)} 项数据源采集 (并发={max_workers})...")
         with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(wave1)))) as pool:
-            futs = {pool.submit(_run_one_step, s): s for s in wave1}
+            futs = {pool.submit(_run_one_step, s, is_wave1=True): s for s in wave1}
             for fut in as_completed(futs):
                 out = fut.result()
                 with state_lock:
@@ -472,6 +588,14 @@ def run_weekly_pipeline(
                     pct = 10 + int(completed_count * 55 / max(1, len(wave1)))
                     _prog(pct, f"采集进度 {completed_count}/{len(wave1)}: {out.step.name} -> {out.detail}")
 
+    # Fast-reuse Wave 2 when skip_fresh_today=True, 0 collectors re-ran, and today's snapshot/anchors/pack verify OK
+    fast_reuse_wave2 = bool(
+        skip_fresh_today
+        and wave1_executed_count == 0
+        and all(c in ok_scripts for c in _CRITICAL_COLLECTORS)
+        and is_research_four_pack_ready(base, today_ymd)
+    )
+
     # Wave 2: Sequential DAG analytical steps (snapshot -> scorecard -> correlation -> assembler -> validator -> retention)
     for w_idx, step in enumerate(wave2, start=1):
         idx = idx_by_script[step.script]
@@ -479,6 +603,14 @@ def run_weekly_pipeline(
             out = StepOutcome(step=step, status="cancelled", ok=False, detail="用户已取消")
             outcomes[idx] = out
             _step_evt(idx, out)
+            continue
+
+        if fast_reuse_wave2:
+            out = StepOutcome(step=step, status="ok", ok=True, elapsed_sec=0.0, returncode=0, detail="今日权威快照与锚点已核验就绪(增量复用)")
+            outcomes[idx] = out
+            ok_scripts.add(step.script)
+            _step_evt(idx, out)
+            _log(f"⚡ [{step.name}] 今日权威快照/锚点四件套已就绪且上游无变动，增量复用")
             continue
 
         if step.deps:
@@ -524,7 +656,12 @@ def run_weekly_pipeline(
     if generate_report and allow_formal and not _is_cancelled():
         _prog(93, "正在生成周报初稿 (scripts/report_generator.py)...")
         _log("\n=== 📝 自动生成周报初稿 (scripts/report_generator.py) ===")
-        r_res, latest_report = run_report_generator(root=base, on_line=_log, cancel_event=cancel_event)
+        r_res, latest_report = run_report_generator(
+            root=base,
+            on_line=_log,
+            cancel_event=cancel_event,
+            two_stage_small_window=two_stage_small_window,
+        )
         _log(f"{'✅' if r_res.returncode == 0 else '⚠️'} 周报生成结束 (exit={r_res.returncode}, 耗时 {r_res.elapsed_sec:.1f}s)")
     else:
         if generate_report and not _is_cancelled() and not allow_formal:

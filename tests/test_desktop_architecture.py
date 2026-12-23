@@ -1652,6 +1652,233 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
         self.assertIn("前值", cg._COMPACT_OUTPUT_REQUIREMENTS)
         self.assertIn("沪深两市", cg._COMPACT_OUTPUT_REQUIREMENTS)
 
+    def test_snapshot_week_chg_backfill_and_gate_b_surgical_self_repair(self):
+        import types
+        from ia_desktop.core import validator_compat as vc
+
+        vc.reset_validator_compat_state()
+        snap_doc = {
+            "snapshot_id": "research_snapshot_20261223",
+            "target_date": "20261223",
+            "facts": [
+                {
+                    "metric_id": "WTI_F",
+                    "value": 78.74,
+                    "observation_date": "2026-12-22",
+                    "quality_status": "PASS",
+                    "fact_id": "WTI_F@2026-12-22",
+                    "source": {"collector": "global_market_collector"},
+                    "derived": {"week": {"pct_change": 2.58}, "ytd": {"pct_change": 11.4}},
+                },
+                {
+                    "metric_id": "GOLD_F",
+                    "value": 3693.7,
+                    "observation_date": "2026-12-22",
+                    "quality_status": "PASS",
+                    "fact_id": "GOLD_F@2026-12-22",
+                    "source": {"collector": "global_market_collector"},
+                    "derived": {"week": {"pct_change": 0.56}},
+                },
+                {
+                    "metric_id": "BTC",
+                    "value": 44234.39,
+                    "observation_date": "2026-12-22",
+                    "quality_status": "PASS",
+                    "fact_id": "BTC@2026-12-22",
+                    "source": {"collector": "global_market_collector"},
+                    "derived": {"week": {"pct_change": -1.24}},
+                },
+            ],
+        }
+        orig_anchors = {
+            "global_market.data.WTI.close": {"value": 78.74, "source_file": "research_snapshot_20261223.json"},
+            "china.turnover.total_amount_billion": {"value": 14017.39, "obs_date": "2026-12-22"},
+        }
+        enriched, added = vc.enrich_global_change_anchors(orig_anchors, snapshot_doc=snap_doc)
+        self.assertGreaterEqual(added, 4)
+        self.assertNotIn("global_market.data.WTI.week_chg", orig_anchors)  # immutable original
+        self.assertEqual(enriched["global_market.data.WTI.week_chg"]["value"], 2.58)
+        self.assertEqual(enriched["global_market.data.GOLD.week_chg"]["value"], 0.56)
+        self.assertEqual(enriched["global_market.data.BTC.week_chg"]["value"], -1.24)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cand = Path(tmp) / "weekly_report_20261223_CANDIDATE.md"
+            body0 = "# 周报\n\n### 一、概览\n" + ("本周市场平稳。" * 40) + "\nA股成交额合计约 14,017.39 亿。\n"
+            cand.write_text(body0, encoding="utf-8")
+
+            def _orig_val(rp_path, _anc, *_a, **_kw):
+                txt = Path(rp_path).read_text(encoding="utf-8")
+                if "沪深两市成交额" not in txt:
+                    return ['⚠️ A股口径: "成交额合计约 14,017.39 亿" — A股成交额必须标注口径']
+                return []
+
+            fake_mod = types.SimpleNamespace(REPORT_CHECKS=[], INDICATOR_SPECS=[])
+            with mock.patch("builtins.print"):
+                out_w = vc.attempt_gate_b_self_repair(
+                    fake_mod,
+                    _orig_val,
+                    str(cand),
+                    enriched,
+                    ['⚠️ A股口径: "成交额合计约 14,017.39 亿" — A股成交额必须标注口径'],
+                    llm_call=lambda _s, _u: '```json\n[{"find": "A股成交额合计约 14,017.39 亿", "replace": "A股沪深两市成交额合计约 14,017.39 亿"}]\n```',
+                )
+            self.assertEqual(out_w, [])
+            self.assertIn("A股沪深两市成交额合计约 14,017.39 亿", cand.read_text(encoding="utf-8"))
+
+    def test_cn_valuation_pboc_omo_and_extended_ashare_parsers_offline(self):
+        from ia_desktop.sources import cn_extended as cnext
+        from ia_desktop.sources import cn_macro
+
+        cn_macro.reset_cn_macro_state()
+        dj_payload = {"data": {"items": [
+            {"index_code": "SH000300", "pe": 13.1291, "pb": 1.3626, "pe_percentile": 0.412, "pb_percentile": 0.255, "ts": 1797955200000},
+            {"index_code": "SH000905", "pe": 25.4181, "pb": 1.8721, "pe_percentile": 0.51, "pb_percentile": 0.33, "ts": 1797955200000},
+            {"index_code": "SZ399393", "pe": 0, "pb": 0.73, "ts": 1797955200000},
+        ]}}
+        parsed_dj = cn_macro.parse_dj_valuation_items(dj_payload, max_ymd="20261231")
+        self.assertEqual(parsed_dj["SH000300"]["pe_ttm"], 13.13)
+        self.assertEqual(parsed_dj["SH000300"]["pb"], 1.36)
+        self.assertNotIn("SZ399393", parsed_dj)
+        self.assertNotIn("000001.SH", cn_macro.DJ_VALUATION_INDEX_MAP)
+
+        df300 = cn_macro.fetch_index_valuation_df("000300.SH", fetcher=lambda _u: dj_payload)
+        self.assertEqual(len(df300), 1)
+        all_data = {"valuation": {"000300.SH": {"name": "沪深300", "date": "20261223", "pe_ttm": 13.13, "pb": 1.36, "turnover_rate": 0.0, "total_mv": 0.0}}}
+        self.assertEqual(cn_macro.relabel_valuation_sources(all_data), ["000300.SH"])
+        self.assertEqual(all_data["valuation"]["000300.SH"]["via"], "danjuan_index_eva")
+        self.assertNotIn("turnover_rate", all_data["valuation"]["000300.SH"])
+
+        omo_on_html = "<html><body>2026年12月23日中国人民银行以固定利率、数量招标方式开展了1170亿元隔夜逆回购操作。期限 操作利率 投标量 中标量 隔夜 1.25% 1170亿元 1170亿元</body></html>"
+        omo_7d_html = "<html><body>2026年12月20日中国人民银行开展了800亿元7天期逆回购操作。期限 操作利率 投标量 中标量 7天 1.50% 800亿元 800亿元</body></html>"
+        ops_on = cnext.parse_pboc_omo_article(omo_on_html)
+        ops_7d = cnext.parse_pboc_omo_article(omo_7d_html)
+        self.assertEqual(ops_on[0]["tenor"], "ON")
+        self.assertEqual(ops_on[0]["rate"], 1.25)
+        self.assertIsNone(ops_on[0]["canonical_7d_line"])
+        self.assertEqual(cn_macro.select_fresh_7d_omo_lines(ops_on, today_iso="2026-12-23"), [])
+        self.assertEqual(len(cn_macro.select_fresh_7d_omo_lines(ops_7d, today_iso="2026-12-23")), 1)
+        self.assertEqual(cn_macro.select_fresh_7d_omo_lines(ops_7d, today_iso="2027-01-15"), [])  # >10d stale blocked
+
+        br = cnext.parse_market_breadth({"data": {"diff": [
+            {"f12": "000001", "f14": "上证指数", "f2": 3578.63, "f3": -0.68, "f6": 5.915e11, "f104": 374, "f105": 1956, "f106": 23},
+            {"f12": "399001", "f14": "深证成指", "f2": 10437.29, "f3": -1.73, "f6": 7.194e11, "f104": 340, "f105": 2566, "f106": 33},
+        ]}})
+        self.assertIsNotNone(br)
+        self.assertEqual(br["total_advancers"], 714)
+        self.assertEqual(br["total_decliners"], 4522)
+
+        sec = cnext.parse_sector_flows({"data": {"diff": [
+            {"f12": "BK0474", "f14": "保险Ⅱ", "f3": 1.12, "f6": 5.3e9, "f62": 2.2e8, "f184": 4.12},
+            {"f12": "BK0473", "f14": "证券Ⅱ", "f3": -1.06, "f6": 1.22e10, "f62": -1.15e9, "f184": -9.41},
+        ]}})
+        self.assertEqual(sec["top_inflows"][0]["name"], "保险Ⅱ")
+        self.assertEqual(sec["top_outflows"][0]["name"], "证券Ⅱ")
+
+        etf = cnext.parse_etf_flows({"data": {"diff": [
+            {"f12": "510300", "f14": "沪深300ETF", "f2": 4.0, "f3": -0.72, "f6": 5.8e9, "f20": 2.68e11, "f62": -3.8e8},
+        ]}})
+        self.assertEqual(etf["etfs"][0]["est_shares_yi"], 670.0)
+
+        sp = cnext.parse_treasury_spreads({"result": {"data": [
+            {"SOLAR_DATE": "2026-12-23 00:00:00", "EMM00588704": 1.1054, "EMM00166466": 1.5211, "EMG00001306": 4.86, "EMG00001310": 5.03},
+        ]}})
+        self.assertEqual(sp["cn_10y"], 1.5211)
+        self.assertEqual(sp["cn_us_10y_spread_bp"], -350.9)
+
+    def test_local_context_probe_two_stage_incremental_review_and_webhook_offline(self):
+        import types
+        from datetime import datetime
+        from ia_desktop.llm import context_guard as cg
+        from ia_desktop.llm import local_probe as lp
+        from ia_desktop.notify import webhook as wh
+        from ia_desktop.sources.pipeline import is_collector_fresh_today
+        from ia_desktop.ui import report_review as rr
+
+        lp.reset_local_probe_cache()
+        # Unloaded model with max_context_length=131072 MUST NOT masquerade as active loaded context
+        lms_unloaded = {"data": [{"id": "qwen-hermes", "state": "not-loaded", "max_context_length": 131072}]}
+        self.assertIsNone(lp.parse_local_model_context_payload(lms_unloaded, "qwen-hermes"))
+        lms_loaded = {"data": [{"id": "qwen-hermes", "state": "loaded", "loaded_context_length": 16384, "max_context_length": 131072}]}
+        self.assertEqual(lp.parse_local_model_context_payload(lms_loaded, "qwen-hermes"), 16384)
+        self.assertEqual(lp.parse_local_model_context_payload({"default_generation_settings": {"n_ctx": 24576}}), 24576)
+
+        # Proactive probe compacts & flips low->none BEFORE request #1 + two-stage Stage 1 outline
+        big_weekly_msgs = [
+            {"role": "system", "content": "# 系统提示词：全球宏观与金融市场观察报告\n严谨研究。"},
+            {"role": "user", "content": (
+                "请基于以下数据和分析框架，生成本周（20261221-20261227）的全球宏观与金融市场观察报告。\n"
+                "## 本周市场数据\n- UST_10Y: 4.84%\n- CCC_OAS: 13.70%\n- WTI: 78.74\n"
+                + ("- 次要填充序列: " + "x" * 160 + "\n") * 220
+                + "## 输出要求\n### 一、本周全球宏观概览\n"
+            )},
+        ]
+        calls_seen: list[dict] = []
+        local_client = types.SimpleNamespace(_client=types.SimpleNamespace(base_url="http://127.0.0.1:1234/v1"))
+
+        def _fake_create(_self, **kw):
+            calls_seen.append(kw)
+            if not kw.get("stream"):
+                return {"choices": [{"message": {"content": "【提纲】美债10Y=4.84%，CCC_OAS=13.70%，WTI=78.74，四经济体与缺口已核对。" * 3}}]}
+            return iter([{"choices": [{"delta": {"content": "正式七节周报正文"}}]}])
+
+        with (
+            mock.patch.object(lp, "probe_local_context_length", return_value=16384),
+            mock.patch.dict(os.environ, {"IA_SMALL_WINDOW_TWO_STAGE": "1"}, clear=False),
+        ):
+            os.environ.pop("MODEL_REASONING_EFFORT", None)
+            stream_res = cg.run_openai_create_with_guard(
+                _fake_create,
+                (local_client,),
+                {"model": "qwen-hermes", "messages": big_weekly_msgs, "max_tokens": 32000, "extra_body": {"reasoning_effort": "low"}, "stream": True},
+                log_fn=lambda _: None,
+            )
+            self.assertIn("正式七节周报正文", lp.extract_completion_text(stream_res))
+        self.assertEqual(len(calls_seen), 2)  # Stage 1 outline + Stage 2 stream (zero 400 retry!)
+        self.assertFalse(calls_seen[0]["stream"])
+        self.assertEqual(calls_seen[1]["max_tokens"], 5120)
+        self.assertEqual(calls_seen[1]["extra_body"]["reasoning_effort"], "none")
+        self.assertIn("第一阶段核验提纲", calls_seen[1]["messages"][-1]["content"])
+        self.assertIn("核心必核锚点速查", calls_seen[1]["messages"][-1]["content"])
+
+        # Same-day collector freshness check
+        with tempfile.TemporaryDirectory() as tmp:
+            root_p = Path(tmp)
+            (root_p / "data" / "daily").mkdir(parents=True)
+            (root_p / "data" / "daily" / "global_20261223.json").write_text(
+                '{"data":{"SPX":{"close":6974.08,"week_chg":0.52}},"generated":"2026-12-23"}', encoding="utf-8"
+            )
+            self.assertEqual(is_collector_fresh_today(root_p, "global_market_collector.py", "20261223"), (True, "global_20261223.json"))
+            self.assertEqual(is_collector_fresh_today(root_p, "jp_market_collector.py", "20261223"), (False, ""))
+
+        # Report review Gate B log parser, HTML badges & week-over-week comparison
+        val_info = rr.parse_validation_log(
+            "校验分级: DEGRADED (存在待复核项)\n"
+            "  ✅ SPX收盘: 报告=6974.08 ≈ 锚点6974.08\n"
+            '  ⚠️ A股口径: "成交额合计约 14,017.39 亿" — 须标口径\n'
+        )
+        self.assertEqual(val_info["grade"], "DEGRADED")
+        self.assertIn("6974.08", val_info["verified_tokens"])
+        self.assertEqual(val_info["issues"][0]["token"], "成交额合计约 14,017.39 亿")
+        html_out = rr.render_annotated_report_html("# 周报\n【事实】SPX 6974.08，成交额合计约 14,017.39 亿。", val_info)
+        self.assertIn("Gate B 已核验锚点", html_out)
+        self.assertIn("Gate B 待复核/口径提示", html_out)
+        cmp_html = rr.build_week_comparison_html("SPX 6974.08，VIX 23.77。", "SPX 6900.00，VIX 20.10。")
+        self.assertIn("+74.08", cmp_html)
+
+        # Threshold alerts, webhook payloads & schedule deduplication
+        alerts = wh.evaluate_threshold_alerts(metrics_override={"CCC_OAS": (13.70, "2026-12-22"), "HY_OAS": (3.91, "2026-12-22"), "CURVE_2S10S": (-0.12, "2026-12-22")})
+        self.assertEqual(len(alerts), 3)
+        u_fs, p_fs = wh.build_webhook_request("feishu", "https://open.feishu.cn/open-apis/bot/v2/hook/abc123456", "告警", "内容")
+        self.assertEqual(p_fs["msg_type"], "interactive")
+        u_tg, p_tg = wh.build_webhook_request("telegram", "123456:ABCDEF", "告警", "内容", telegram_chat_id="-10099")
+        self.assertIn("api.telegram.org", u_tg)
+        self.assertEqual(p_tg["chat_id"], "-10099")
+        scfg = {"schedule_enabled": True, "schedule_weekday": 2, "schedule_time": "08:30"}  # Wednesday=2
+        fire1, fk = wh.should_fire_schedule(scfg, datetime(2026, 12, 23, 8, 31), "")
+        self.assertTrue(fire1)
+        fire2, _ = wh.should_fire_schedule(scfg, datetime(2026, 12, 23, 8, 32), fk)
+        self.assertFalse(fire2)
+
     def test_format_cli_output_formats_ia_cli_envelope_and_preserves_plain_text(self):
         from ia_desktop.ui.bridge import format_cli_output
 

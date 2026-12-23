@@ -89,7 +89,9 @@ class InvestmentAgentWindow(QMainWindow):
             collect_llm_cfg=lambda: self.settings_page.collect_llm_cfg(),
             toggle_auto_update_timer=self._toggle_auto_update_timer,
             notify_tray=self._notify_tray,
+            run_metric_inquiry=self._run_metric_inquiry,
         )
+        self._last_sched_fire_key = ""
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -188,9 +190,18 @@ class InvestmentAgentWindow(QMainWindow):
         self,
         mode: str | None = None,
         generate_report: bool | None = None,
+        skip_fresh_today: bool | None = None,
     ) -> None:
         self._navigate_to(1)
-        self.analysis_page.start_weekly_pipeline(mode=mode, generate_report=generate_report)
+        self.analysis_page.start_weekly_pipeline(
+            mode=mode,
+            generate_report=generate_report,
+            skip_fresh_today=skip_fresh_today,
+        )
+
+    def _run_metric_inquiry(self, metric_id: str, metric_name: str = "", action: str = "research") -> None:
+        self._navigate_to(1)
+        self.analysis_page.run_metric_inquiry(metric_id, metric_name=metric_name, action=action)
 
     def _set_status(self, text: str, color: str = "#10B981") -> None:
         self.status_badge.setText(text)
@@ -235,12 +246,17 @@ class InvestmentAgentWindow(QMainWindow):
             act_show.triggered.connect(self._show_from_tray)
             act_pipe = QAction("🚀 运行 15 步周报管线", self)
             act_pipe.triggered.connect(lambda: (self._show_from_tray(), self._start_weekly_pipeline(mode="parallel")))
-            act_update = QAction("⚡ 立即增量更新数据", self)
+            act_resume = QAction("⚡ 补跑缺失步并生成周报", self)
+            act_resume.triggered.connect(
+                lambda: (self._show_from_tray(), self._start_weekly_pipeline(mode="parallel", generate_report=True, skip_fresh_today=True))
+            )
+            act_update = QAction("🔄 立即增量更新数据", self)
             act_update.triggered.connect(self.sources_page.run_macro_update_with_progress)
             act_quit = QAction("退出程序", self)
             act_quit.triggered.connect(self._quit_from_tray)
             tray_menu.addAction(act_show)
             tray_menu.addAction(act_pipe)
+            tray_menu.addAction(act_resume)
             tray_menu.addAction(act_update)
             tray_menu.addSeparator()
             tray_menu.addAction(act_quit)
@@ -255,6 +271,25 @@ class InvestmentAgentWindow(QMainWindow):
         self.update_timer.timeout.connect(self.sources_page.run_macro_update_with_progress)
         if self.settings_page.chk_auto_update.isChecked():
             self.update_timer.start()
+
+        self.schedule_timer = QTimer(self)
+        self.schedule_timer.setInterval(45 * 1000)
+        self.schedule_timer.timeout.connect(self._check_scheduled_pipeline)
+        self.schedule_timer.start()
+
+    def _check_scheduled_pipeline(self) -> None:
+        from datetime import datetime
+        from ia_desktop.notify.webhook import load_notify_config, should_fire_schedule
+
+        try:
+            ncfg = load_notify_config()
+            fire, fkey = should_fire_schedule(ncfg, datetime.now(), self._last_sched_fire_key)
+            if fire:
+                self._last_sched_fire_key = fkey
+                self._notify_tray("Investment Agent 定时跑批", "已到达设定时间，正在后台启动 15 步研究管线与周报生成...", 4000)
+                self.analysis_page.start_weekly_pipeline(mode="parallel", generate_report=True, skip_fresh_today=False)
+        except Exception:
+            pass
 
     def _toggle_auto_update_timer(self, enabled: bool) -> None:
         if hasattr(self, "update_timer"):

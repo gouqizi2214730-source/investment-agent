@@ -258,12 +258,25 @@ def test_connection(config: dict[str, Any] | None = None) -> dict[str, Any]:
             max_tokens=16,
             timeout=20,
         )
-        return {
+        reply_s = res.get("content", "").strip() or "OK"
+        out_doc: dict[str, Any] = {
             "ok": True,
             "provider": cfg.get("provider"),
             "model": res.get("model"),
-            "reply": res.get("content", "").strip() or "OK",
+            "reply": reply_s,
         }
+        if cfg.get("is_local"):
+            try:
+                from ia_desktop.llm.local_probe import probe_local_context_length
+
+                ctx_len = probe_local_context_length(str(cfg.get("base_url") or ""), str(cfg.get("model") or ""))
+                if ctx_len is not None:
+                    out_doc["loaded_context_length"] = ctx_len
+                    tip = "，建议调至 32768+" if ctx_len < 32768 else "，可零裁剪容纳完整周报"
+                    out_doc["reply"] = f"{reply_s}  [已探测加载上下文窗口: {ctx_len} tokens{tip}]"
+            except Exception:
+                pass
+        return out_doc
     except Exception as exc:
         err_msg = str(exc)
         if cfg.get("is_local") or "400" in err_msg or "404" in err_msg:

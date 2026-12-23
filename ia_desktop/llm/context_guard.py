@@ -1001,9 +1001,15 @@ _TIGHT_LOCAL_MAX_TOKENS: int = 5120
 
 
 def reset_reasoning_guard_state() -> None:
-    """Clear in-process reasoning-exhaustion markers (intended for tests)."""
+    """Clear in-process reasoning-exhaustion markers and local context-probe cache (intended for tests)."""
     _REASONING_EXHAUSTED_KEYS.clear()
     _REASONING_TEMPLATE_DISABLE_KEYS.clear()
+    try:
+        from ia_desktop.llm.local_probe import reset_local_probe_cache
+
+        reset_local_probe_cache()
+    except Exception:
+        pass
 
 
 def to_openai_wire_reasoning_effort(raw: str) -> str:
@@ -1317,12 +1323,111 @@ def run_openai_create_with_guard(
             kwargs["extra_body"] = extra
             log_fn("  ℹ️ [llm-context-guard] 上次禁用 reasoning_effort 后仍耗尽思考预算，本次附加 chat_template_kwargs.enable_thinking=false")
 
+    from ia_desktop.llm.local_probe import (
+        build_stage1_outline_messages,
+        extract_completion_text,
+        extract_core_anchor_digest,
+        probe_local_context_length,
+    )
+
+    orig_messages_for_weekly: list[dict[str, Any]] | None = None
+    core_anchor_digest = ""
+    if isinstance(kwargs.get("messages"), list) and is_weekly_report_prompt(kwargs["messages"]):
+        orig_messages_for_weekly = copy.deepcopy(kwargs["messages"])
+        core_anchor_digest = extract_core_anchor_digest(orig_messages_for_weekly)
+
     dropped_all: list[str] = []
     compact_attempt = 0
     reasoning_stripped = False
     template_kwargs_stripped = False
+    stage1_done = False
+    stage1_block = ""
     tried_efforts: set[str] = set()
     last_exc: Exception | None = None
+
+    def _build_weekly_small_window_suffix() -> str:
+        nonlocal stage1_done, stage1_block
+        if orig_messages_for_weekly is None:
+            return ""
+        two_stage_on = os.environ.get("IA_SMALL_WINDOW_TWO_STAGE", "").strip() == "1"
+        if two_stage_on and not stage1_done:
+            stage1_done = True
+            try:
+                s1_msgs = build_stage1_outline_messages(orig_messages_for_weekly, core_anchor_digest)
+                s1_kw: dict[str, Any] = {
+                    "model": kwargs.get("model"),
+                    "messages": s1_msgs,
+                    "max_tokens": 1400,
+                    "temperature": 0.1,
+                    "stream": False,
+                }
+                if not reasoning_stripped:
+                    s1_kw["extra_body"] = {"reasoning_effort": _DISABLE_REASONING_WIRE}
+                log_fn("  🧠 [two-stage] 已启用小窗口双阶段精炼生成：正在执行第 1/2 步（提取四经济体与核心锚点提纲）...")
+                s1_res = call_fn(*call_args, **s1_kw)
+                outline = extract_completion_text(s1_res)[:2200]
+                if len(outline) >= 80:
+                    stage1_block = "\n\n## 第一阶段核验提纲（四经济体与核心锚点预提炼，请据此展开七节完整报告）\n" + outline + "\n"
+                    log_fn(f"  ✅ [two-stage] 第 1/2 步提纲提取完成 ({len(outline)} 字符)，开始第 2/2 步七节周报统稿...")
+            except Exception as s1_exc:
+                log_fn(f"  ℹ️ [two-stage] 第 1 步提纲提取跳过 ({type(s1_exc).__name__})，回退单阶段核心锚点速查模式")
+        return stage1_block + core_anchor_digest
+
+    def _append_suffix_to_last_user(msgs: list[dict[str, Any]], suffix: str) -> list[dict[str, Any]]:
+        if not suffix:
+            return msgs
+        out = [dict(m) for m in msgs]
+        for idx in range(len(out) - 1, -1, -1):
+            if out[idx].get("role") == "user" and isinstance(out[idx].get("content"), str):
+                if "## 核心必核锚点速查" not in out[idx]["content"]:
+                    out[idx]["content"] = out[idx]["content"].rstrip("\n") + suffix
+                break
+        return out
+
+    # Proactive local context-window probe (LM Studio / llama-server / Ollama): adapt BEFORE request #1
+    if is_local and isinstance(kwargs.get("messages"), list):
+        probed_ctx = probe_local_context_length(base_url, str(kwargs.get("model") or ""))
+        if probed_ctx is not None:
+            init_msgs = kwargs["messages"]
+            init_chars = count_messages_chars(init_msgs)
+            est_prompt_tok = max(1, int(init_chars / 1.55))
+            init_max = kwargs.get("max_tokens") if isinstance(kwargs.get("max_tokens"), int) else None
+            min_needed = MIN_REPORT_CONTEXT_TOKENS if orig_messages_for_weekly is not None else MIN_GENERIC_CONTEXT_TOKENS
+            if probed_ctx >= min_needed and (
+                (init_max is not None and est_prompt_tok + init_max > probed_ctx)
+                or est_prompt_tok > int(probed_ctx * 0.82)
+            ):
+                p_info = ContextOverflowInfo(
+                    context_limit=probed_ctx,
+                    prompt_tokens=est_prompt_tok,
+                    requested_tokens=est_prompt_tok + (init_max or 0),
+                    raw_message="proactive_local_probe",
+                )
+                p_target_chars, p_clamped_max, _ = compute_prompt_budget(init_chars, p_info, init_max)
+                if p_clamped_max is not None and (init_max is None or p_clamped_max < init_max):
+                    kwargs["max_tokens"] = p_clamped_max
+                eff_max0 = kwargs.get("max_tokens")
+                if (
+                    not configured_effort
+                    and isinstance(eff_max0, int)
+                    and eff_max0 <= _TIGHT_LOCAL_MAX_TOKENS
+                    and _get_reasoning_effort(kwargs) == "low"
+                ):
+                    _set_reasoning_effort(kwargs, _DISABLE_REASONING_WIRE)
+                if p_target_chars < init_chars:
+                    suffix0 = _build_weekly_small_window_suffix() if probed_ctx <= 24576 else ""
+                    body_budget0 = max(1600, p_target_chars - len(suffix0))
+                    p_comp = compact_messages_to_budget(init_msgs, body_budget0)
+                    if p_comp.changed:
+                        kwargs["messages"] = _append_suffix_to_last_user(p_comp.messages, suffix0)
+                        for lbl in p_comp.dropped_labels:
+                            if lbl not in dropped_all:
+                                dropped_all.append(lbl)
+                tip = "；建议在 LM Studio 将 Context Length 调至 32768+ 以零裁剪保留全部9项数据" if probed_ctx < 32768 else ""
+                log_fn(
+                    f"  🔎 [context-probe] 探测到本地模型实际已加载上下文窗口={probed_ctx} tokens，"
+                    f"已在首次请求前一步到位适配预算 (max_tokens={kwargs.get('max_tokens')}{tip})"
+                )
 
     def _mark_reasoning_exhausted(finish_reason: str | None) -> None:
         if configured_effort in ("on", "medium", "high", "xhigh"):
@@ -1447,7 +1552,13 @@ def run_openai_create_with_guard(
                         f"已自动将 reasoning_effort 从 low 切换为 {_DISABLE_REASONING_WIRE} 以免思考链耗尽正文预算"
                     )
 
-            comp = compact_messages_to_budget(messages, target_chars) if target_chars < before_chars else CompactionResult(
+            suffix_extra = (
+                _build_weekly_small_window_suffix()
+                if (report_mode and target_chars < before_chars and (overflow.context_limit or 16384) <= 24576)
+                else ""
+            )
+            body_target = max(1600, target_chars - len(suffix_extra)) if suffix_extra else target_chars
+            comp = compact_messages_to_budget(messages, body_target) if target_chars < before_chars else CompactionResult(
                 messages=messages, changed=False, tier=0, before_chars=before_chars, after_chars=before_chars
             )
             if not comp.changed and not max_changed:
@@ -1460,7 +1571,7 @@ def run_openai_create_with_guard(
                 raise UnrecoverableContextError(diag, info=overflow) from exc
 
             if comp.changed:
-                kwargs["messages"] = comp.messages
+                kwargs["messages"] = _append_suffix_to_last_user(comp.messages, suffix_extra)
                 for lbl in comp.dropped_labels:
                     if lbl not in dropped_all:
                         dropped_all.append(lbl)
@@ -1469,10 +1580,11 @@ def run_openai_create_with_guard(
             ctx_lbl = f"{overflow.context_limit}" if overflow.context_limit else "未知"
             req_lbl = f"{overflow.effective_prompt_tokens or overflow.requested_tokens}" if (overflow.effective_prompt_tokens or overflow.requested_tokens) else "?"
             if comp.changed:
-                est_s = f"≈{target_tok} tokens" if target_tok else f"{comp.after_chars} 字符"
+                after_len = count_messages_chars(kwargs["messages"])
+                est_s = f"≈{target_tok} tokens" if target_tok else f"{after_len} 字符"
                 log_fn(
                     f"  ⚠️ [llm-context-guard] 触发第 {comp.tier} 档上下文自适应"
-                    f" (窗口 {ctx_lbl}, 原请求 {req_lbl} → {est_s}, {before_chars}→{comp.after_chars} 字符"
+                    f" (窗口 {ctx_lbl}, 原请求 {req_lbl} → {est_s}, {before_chars}→{after_len} 字符"
                     f"{f', max_tokens→{clamped_max}' if max_changed else ''})"
                     f" | 已省略: {'、'.join(comp.dropped_labels) or '空白排版'}"
                 )

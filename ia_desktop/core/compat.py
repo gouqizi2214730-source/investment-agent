@@ -680,14 +680,30 @@ def apply_akshare_compat(ak_mod: Any, cfg: dict[str, Any] | None = None) -> None
             continue
         if upstream_name != target_name or upstream_name not in mod_dict:
             setattr(ak_mod, upstream_name, target_fn)
+    try:
+        from ia_desktop.sources.cn_macro import install_china_collector_hooks
+
+        install_china_collector_hooks()
+    except Exception:
+        pass
 
 
-def _tushare_monthly_fallback(api_name: str) -> Any:
-    """EM ``datacenter-web`` CPI/PPI YoY when Tushare is unavailable (``None`` for other APIs/failures)."""
+def _reset_main_tushare_sleep_gate() -> None:
+    """Prevent ``china_market_collector._index_daily`` from printing 61s wait lines when Tushare is disabled."""
+    main_mod = sys.modules.get("__main__")
+    if main_mod is not None and hasattr(main_mod, "_index_daily_last_ts"):
+        try:
+            setattr(main_mod, "_index_daily_last_ts", 0.0)
+        except Exception:
+            pass
+
+
+def _tushare_monthly_fallback(api_name: str, **kwargs: Any) -> Any:
+    """EM ``datacenter-web`` CPI/PPI YoY & Danjuan index valuation fallback when Tushare is unavailable."""
     try:
         from ia_desktop.sources.cn_macro import tushare_monthly_fallback
 
-        return tushare_monthly_fallback(api_name)
+        return tushare_monthly_fallback(api_name, **kwargs)
     except Exception:
         return None
 
@@ -696,11 +712,12 @@ class _DisabledTushareClient:
     """Fast-fail stub client used when the user explicitly cleared ``TUSHARE_TOKEN`` (blocks stale ``~/tk.csv``)."""
 
     def query(self, api_name: str, fields: str = "", **kwargs: Any) -> Any:
-        del fields, kwargs
-        fb = _tushare_monthly_fallback(api_name)
+        del fields
+        _reset_main_tushare_sleep_gate()
+        fb = _tushare_monthly_fallback(api_name, **kwargs)
         if fb is not None:
             return fb
-        raise RuntimeError(f"Tushare Token 已清空（跳过 {api_name}，直转同花顺/腾讯/东财多源免费通道）")
+        raise RuntimeError(f"Tushare未配置（跳过 {api_name}，直转免费多源通道）")
 
     def __getattr__(self, api_name: str) -> Any:
         if api_name.startswith("_"):
@@ -722,11 +739,13 @@ def apply_tushare_compat(ts_mod: Any) -> None:
         def _guarded_query(api_name: str, fields: str = "", **kwargs: Any) -> Any:
             global _TUSHARE_AUTH_FAILED, _TUSHARE_INDEX_DAILY_DISABLED
             if _TUSHARE_AUTH_FAILED:
-                fb = _tushare_monthly_fallback(api_name)
+                _reset_main_tushare_sleep_gate()
+                fb = _tushare_monthly_fallback(api_name, **kwargs)
                 if fb is not None:
                     return fb
                 raise RuntimeError("Tushare token 无效或已清空（已熔断，跳过重复请求直转同花顺/腾讯/东财源）")
             if _TUSHARE_INDEX_DAILY_DISABLED and api_name == "index_daily":
+                _reset_main_tushare_sleep_gate()
                 raise RuntimeError("Tushare index_daily 配额/频率已达上限（已熔断，直转同花顺/腾讯/东财源）")
             try:
                 return orig_query(api_name, fields, **kwargs)
@@ -735,9 +754,11 @@ def apply_tushare_compat(ts_mod: Any) -> None:
                 low = msg.lower()
                 if any(m in msg or m in low for m in _TUSHARE_AUTH_FAIL_MARKERS):
                     _TUSHARE_AUTH_FAILED = True
+                    _reset_main_tushare_sleep_gate()
                 elif api_name == "index_daily" and any(m in msg for m in _TUSHARE_PERM_FAIL_MARKERS):
                     _TUSHARE_INDEX_DAILY_DISABLED = True
-                fb = _tushare_monthly_fallback(api_name) if _TUSHARE_AUTH_FAILED else None
+                    _reset_main_tushare_sleep_gate()
+                fb = _tushare_monthly_fallback(api_name, **kwargs) if _TUSHARE_AUTH_FAILED else None
                 if fb is not None:
                     return fb
                 raise

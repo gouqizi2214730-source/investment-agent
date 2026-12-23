@@ -1,17 +1,21 @@
-"""Page 0: Global Macro Overview (real coverage matrix, KPI cards, filterable indicators, market trend chart)."""
+"""Page 0: Global Macro Overview (real coverage matrix, KPI cards, filterable indicators, market trend chart & CN extended)."""
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any
 
-from PySide6.QtGui import QColor
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QAction, QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
+    QSplitter,
     QTableWidgetItem,
     QTabWidget,
     QVBoxLayout,
@@ -19,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from ia_desktop.core.paths import BASE_DIR, engine_root_dir
+from ia_desktop.sources import cn_extended as cnext
 from ia_desktop.ui.bridge import get_data_sources, get_workbench_data, read_json
 from ia_desktop.ui.pages.base import AppContext
 from ia_desktop.ui.widgets import TrendChartWidget, make_kpi_card, make_table
@@ -45,12 +50,17 @@ class MacroPage(QWidget):
         btn_pipe = QPushButton("🚀 运行 15 步采集管线")
         btn_pipe.setObjectName("SuccessBtn")
         btn_pipe.clicked.connect(lambda: self.ctx.start_weekly_pipeline(mode="parallel", generate_report=False))
+        btn_resume = QPushButton("⚡ 补跑缺失步+周报")
+        btn_resume.clicked.connect(
+            lambda: self.ctx.start_weekly_pipeline(mode="parallel", generate_report=True, skip_fresh_today=True)
+        )
         btn_ref = QPushButton("刷新宏观快照")
         btn_ref.setObjectName("PrimaryBtn")
         btn_ref.clicked.connect(self.load_data)
         hdr.addWidget(title)
         hdr.addStretch()
         hdr.addWidget(btn_pipe)
+        hdr.addWidget(btn_resume)
         hdr.addWidget(btn_ref)
         lay.addLayout(hdr)
 
@@ -66,6 +76,8 @@ class MacroPage(QWidget):
         tabs = QTabWidget()
         self.tbl_matrix = make_table(["经济体", "维度覆盖"])
         self.tbl_indicators = make_table(["经济体", "指标 ID", "名称", "最新值", "单位", "日期", "状态"])
+        self.tbl_indicators.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tbl_indicators.customContextMenuRequested.connect(self._on_indicator_context_menu)
         tabs.addTab(self.tbl_matrix, "经济体×维度覆盖矩阵")
 
         ind_w = QWidget()
@@ -73,15 +85,20 @@ class MacroPage(QWidget):
         ind_lay.setContentsMargins(0, 6, 0, 0)
         ind_filter_bar = QHBoxLayout()
         self.ed_ind_filter = QLineEdit()
-        self.ed_ind_filter.setPlaceholderText("🔍 按经济体 / 指标 ID / 名称 / 状态实时过滤...")
+        self.ed_ind_filter.setPlaceholderText("🔍 按经济体 / 指标 ID / 名称 / 状态实时过滤（右键任意指标可一键追问）...")
         self.ed_ind_filter.textChanged.connect(self._filter_indicators_table)
         self.chk_ind_cb_only = QCheckBox("仅看五大央行实时指标")
         self.chk_ind_cb_only.toggled.connect(self._filter_indicators_table)
         self.chk_ind_bad_only = QCheckBox("仅看异常 / 缺失项")
         self.chk_ind_bad_only.toggled.connect(self._filter_indicators_table)
-        ind_filter_bar.addWidget(self.ed_ind_filter, 1)
-        ind_filter_bar.addWidget(self.chk_ind_cb_only)
-        ind_filter_bar.addWidget(self.chk_ind_bad_only)
+        b_inq_res = QPushButton("🔎 接地追问选中指标")
+        b_inq_res.clicked.connect(lambda: self._trigger_selected_indicator_inquiry("research"))
+        b_inq_his = QPushButton("📈 历史分位")
+        b_inq_his.clicked.connect(lambda: self._trigger_selected_indicator_inquiry("history"))
+        b_inq_ana = QPushButton("🕰️ 相似周期")
+        b_inq_ana.clicked.connect(lambda: self._trigger_selected_indicator_inquiry("analog"))
+        for w in (self.ed_ind_filter, self.chk_ind_cb_only, self.chk_ind_bad_only, b_inq_res, b_inq_his, b_inq_ana):
+            ind_filter_bar.addWidget(w, 1 if w is self.ed_ind_filter else 0)
         ind_lay.addLayout(ind_filter_bar)
         ind_lay.addWidget(self.tbl_indicators, 1)
         tabs.addTab(ind_w, "美/中/欧/日/全球/港主要宏观指标")
@@ -90,7 +107,9 @@ class MacroPage(QWidget):
         mkt_lay = QVBoxLayout(mkt_w)
         self.tbl_market = make_table(["资产/指标", "最新", "1m 变化", "3m 变化", "1y 变化", "5y 变化"])
         self.tbl_market.cellClicked.connect(self._on_market_row_clicked)
-        self.trend_chart = TrendChartWidget("市场趋势走势图 (点击上方资产行切换)")
+        self.tbl_market.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tbl_market.customContextMenuRequested.connect(self._on_market_context_menu)
+        self.trend_chart = TrendChartWidget("市场趋势走势图 (点击上方资产行切换，右键资产可联动追问)")
         sec_bar = QHBoxLayout()
         sec_bar.addWidget(QLabel("副轴叠加对比指标:"))
         self.sec_combo = QComboBox()
@@ -102,6 +121,27 @@ class MacroPage(QWidget):
         mkt_lay.addWidget(self.tbl_market, 3)
         mkt_lay.addWidget(self.trend_chart, 2)
         tabs.addTab(mkt_w, "市场 1m/3m/1y/5y 多窗口变化与走势图")
+
+        cn_w = QWidget()
+        cn_lay = QVBoxLayout(cn_w)
+        cn_top = QHBoxLayout()
+        self.lbl_cn_ext_summary = QLabel("正在加载 A 股市场广度、行业资金、宽基 ETF、中债曲线与央行逆回购动态...")
+        self.lbl_cn_ext_summary.setWordWrap(True)
+        self.lbl_cn_ext_summary.setStyleSheet("color: #E2E8F0; font-size: 13px;")
+        btn_ref_cn = QPushButton("🔄 实时刷新 A 股扩展指标")
+        btn_ref_cn.setObjectName("PrimaryBtn")
+        btn_ref_cn.clicked.connect(self._refresh_cn_extended_live)
+        cn_top.addWidget(self.lbl_cn_ext_summary, 1)
+        cn_top.addWidget(btn_ref_cn)
+        cn_lay.addLayout(cn_top)
+        cn_split = QSplitter(Qt.Orientation.Horizontal)
+        self.tbl_cn_sectors = make_table(["行业板块", "涨跌幅", "主力净流(亿)", "净占比", "成交额(亿)"])
+        self.tbl_cn_etfs = make_table(["代码", "宽基 ETF", "最新价", "涨跌幅", "估算份额(亿份)", "规模(亿)", "主力净流(亿)"])
+        cn_split.addWidget(self.tbl_cn_sectors)
+        cn_split.addWidget(self.tbl_cn_etfs)
+        cn_split.setSizes([520, 580])
+        cn_lay.addWidget(cn_split, 1)
+        tabs.addTab(cn_w, "🇨🇳 A股广度・行业资金・ETF・中美利差")
 
         lay.addWidget(tabs, 1)
 
@@ -328,6 +368,139 @@ class MacroPage(QWidget):
         for idx, m in enumerate(mkt_rows):
             self.sec_combo.addItem(str(m.get("name", f"指标{idx}")), idx)
         self.sec_combo.blockSignals(False)
+        self._render_cn_extended(cnext.load_latest_cn_extended())
+
+    def _render_cn_extended(self, doc: dict[str, Any]) -> None:
+        if not doc:
+            self.lbl_cn_ext_summary.setText(
+                "尚无 A 股扩展快照。点击右侧「🔄 实时刷新 A 股扩展指标」或运行第 2 步 A 股采集后，将在此展示全 A 涨跌广度、20 大行业主力净流、6 大宽基 ETF 份额规模、10Y 中债/中美利差及央行逆回购动态。"
+            )
+            self.tbl_cn_sectors.setRowCount(0)
+            self.tbl_cn_etfs.setRowCount(0)
+            return
+
+        parts: list[str] = []
+        br = doc.get("breadth") or {}
+        if br:
+            parts.append(
+                f"📊 全A广度: 上涨 {br.get('total_advancers')} / 下跌 {br.get('total_decliners')} / 平 {br.get('total_unchanged')} "
+                f"(上涨占比 {br.get('adv_pct')}%, 涨跌比 {br.get('adv_dec_ratio')})"
+            )
+        bs = doc.get("bond_spreads") or {}
+        if bs:
+            parts.append(
+                f"🏦 中债/中美利差 ({bs.get('date')}): 10Y中债={bs.get('cn_10y')}% | 10Y美债={bs.get('us_10y')}% | "
+                f"中美10Y利差={bs.get('cn_us_10y_spread_bp')}bp | 中债10Y-2Y={bs.get('cn_10y_2y_bp')}bp"
+            )
+        ef = doc.get("etf_flows") or {}
+        if ef and ef.get("total_net_main_inflow_yi") is not None:
+            parts.append(f"💰 6大宽基ETF合计主力净流: {ef.get('total_net_main_inflow_yi'):+.2f} 亿元 (总规模 {ef.get('total_market_cap_yi')} 亿)")
+        omo = (doc.get("pboc_omo") or {}).get("latest") or {}
+        if omo:
+            amt_s = f", 投放{omo['amount_yi']}亿" if omo.get("amount_yi") is not None else ""
+            parts.append(f"🏛️ 央行最新逆回购 ({omo.get('date')}): {omo.get('tenor')} 利率 {omo.get('rate')}%{amt_s}")
+        self.lbl_cn_ext_summary.setText("   |   ".join(parts) if parts else f"已更新时间: {doc.get('generated_at', '')}")
+
+        sectors = ((doc.get("sector_flows") or {}).get("sectors")) or []
+        self.tbl_cn_sectors.setRowCount(len(sectors))
+        for r, s in enumerate(sectors):
+            net_v = float(s.get("net_inflow_yi") or 0.0)
+            pct_v = s.get("pct_chg")
+            vals = [
+                s.get("name", ""),
+                f"{pct_v:+.2f}%" if isinstance(pct_v, (int, float)) else "—",
+                f"{net_v:+.2f}",
+                f"{s['net_ratio_pct']:+.2f}%" if isinstance(s.get("net_ratio_pct"), (int, float)) else "—",
+                f"{s['turnover_yi']:.2f}" if isinstance(s.get("turnover_yi"), (int, float)) else "—",
+            ]
+            fg = QColor("#34D399") if net_v > 0 else (QColor("#FB7185") if net_v < 0 else QColor("#E2E8F0"))
+            for c, txt in enumerate(vals):
+                it = QTableWidgetItem(str(txt))
+                if c in (1, 2, 3):
+                    it.setForeground(fg)
+                self.tbl_cn_sectors.setItem(r, c, it)
+
+        etfs = ((doc.get("etf_flows") or {}).get("etfs")) or []
+        self.tbl_cn_etfs.setRowCount(len(etfs))
+        for r, e in enumerate(etfs):
+            net_e = float(e.get("net_main_inflow_yi") or 0.0)
+            pct_e = e.get("pct_chg")
+            vals = [
+                e.get("code", ""),
+                e.get("name", ""),
+                f"{e['price']:.3f}" if isinstance(e.get("price"), (int, float)) else "—",
+                f"{pct_e:+.2f}%" if isinstance(pct_e, (int, float)) else "—",
+                f"{e['est_shares_yi']:.2f}" if isinstance(e.get("est_shares_yi"), (int, float)) else "—",
+                f"{e['market_cap_yi']:.2f}" if isinstance(e.get("market_cap_yi"), (int, float)) else "—",
+                f"{net_e:+.2f}" if e.get("net_main_inflow_yi") is not None else "—",
+            ]
+            fg = QColor("#34D399") if net_e > 0 else (QColor("#FB7185") if net_e < 0 else QColor("#E2E8F0"))
+            for c, txt in enumerate(vals):
+                it = QTableWidgetItem(str(txt))
+                if c in (3, 6):
+                    it.setForeground(fg)
+                self.tbl_cn_etfs.setItem(r, c, it)
+
+    def _refresh_cn_extended_live(self) -> None:
+        self.lbl_cn_ext_summary.setText("正在实时拉取东财全A涨跌广度、20大行业资金、6大宽基ETF、中债收益率及人民银行逆回购公告...")
+
+        def _fetch_cn_ext() -> dict[str, Any]:
+            _path, doc = cnext.save_cn_extended_snapshot()
+            return doc
+
+        def _done_cn_ext(doc: dict[str, Any], err: str | None) -> None:
+            if err:
+                self.lbl_cn_ext_summary.setText(f"拉取 A 股扩展指标失败: {err}")
+                return
+            self._render_cn_extended(doc or {})
+
+        self.ctx.run_bg("刷新A股扩展指标", _fetch_cn_ext, _done_cn_ext)
+
+    def _selected_indicator_pair(self) -> tuple[str, str]:
+        row = self.tbl_indicators.currentRow()
+        if 0 <= row < self.tbl_indicators.rowCount():
+            id_it = self.tbl_indicators.item(row, 1)
+            nm_it = self.tbl_indicators.item(row, 2)
+            return (id_it.text().strip() if id_it else ""), (nm_it.text().strip() if nm_it else "")
+        return "UST_10Y", "10Y美债收益率"
+
+    def _trigger_selected_indicator_inquiry(self, action: str) -> None:
+        mid, name = self._selected_indicator_pair()
+        if self.ctx.run_metric_inquiry is not None and mid:
+            self.ctx.run_metric_inquiry(mid, name, action)
+
+    def _show_inquiry_menu(self, global_pos: Any, mid: str, name: str) -> None:
+        if not mid or self.ctx.run_metric_inquiry is None:
+            return
+        menu = QMenu(self)
+        a_res = QAction(f"🔎 零网络接地追问: {name} ({mid})", self)
+        a_res.triggered.connect(lambda: self.ctx.run_metric_inquiry(mid, name, "research"))
+        a_his = QAction(f"📈 查看历史序列与分位数: {mid}", self)
+        a_his.triggered.connect(lambda: self.ctx.run_metric_inquiry(mid, name, "history"))
+        a_ana = QAction("🕰️ 历史相似宏观时期对照 (analog)", self)
+        a_ana.triggered.connect(lambda: self.ctx.run_metric_inquiry(mid, name, "analog"))
+        menu.addAction(a_res)
+        menu.addAction(a_his)
+        menu.addAction(a_ana)
+        menu.exec(global_pos)
+
+    def _on_indicator_context_menu(self, pos: Any) -> None:
+        idx = self.tbl_indicators.indexAt(pos)
+        if idx.isValid():
+            self.tbl_indicators.selectRow(idx.row())
+        mid, name = self._selected_indicator_pair()
+        self._show_inquiry_menu(self.tbl_indicators.viewport().mapToGlobal(pos), mid, name)
+
+    def _on_market_context_menu(self, pos: Any) -> None:
+        idx = self.tbl_market.indexAt(pos)
+        row = idx.row() if idx.isValid() else self.tbl_market.currentRow()
+        if 0 <= row < self.tbl_market.rowCount():
+            self.tbl_market.selectRow(row)
+            nm_it = self.tbl_market.item(row, 0)
+            label = nm_it.text().strip() if nm_it else ""
+            m = re.search(r"\(([A-Za-z0-9_=^-]+)\)", label)
+            mid = m.group(1) if m else label.split()[0]
+            self._show_inquiry_menu(self.tbl_market.viewport().mapToGlobal(pos), mid, label)
 
     def _on_market_row_clicked(self, row: int, _col: int) -> None:
         if 0 <= row < len(self._mkt_cache):

@@ -21,6 +21,7 @@ class AppContext:
     collect_llm_cfg: Callable[[], dict[str, Any]]
     toggle_auto_update_timer: Callable[[bool], None]
     notify_tray: Callable[[str, str, int], None]
+    run_metric_inquiry: Callable[..., None] | None = None
 
     def new_cancel_event(self) -> threading.Event:
         return threading.Event()

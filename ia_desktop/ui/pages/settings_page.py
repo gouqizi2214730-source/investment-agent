@@ -107,6 +107,65 @@ class SettingsPage(QWidget):
         tray_row.addStretch()
         lay.addLayout(tray_row)
 
+        card_notify = QFrame()
+        card_notify.setObjectName("Card")
+        nl = QVBoxLayout(card_notify)
+        nl.setSpacing(6)
+        r_sched = QHBoxLayout()
+        self.chk_sched_enable = QCheckBox("⏰ 定时自动运行 15 步管线+周报")
+        self.cmb_sched_day = QComboBox()
+        for d_lbl, d_val in (
+            ("每周六", 5), ("每周日", 6), ("每天", -1),
+            ("每周一", 0), ("每周二", 1), ("每周三", 2), ("每周四", 3), ("每周五", 4),
+        ):
+            self.cmb_sched_day.addItem(d_lbl, d_val)
+        self.ed_sched_time = QLineEdit("08:30")
+        self.ed_sched_time.setFixedWidth(72)
+        self.ed_sched_time.setPlaceholderText("HH:MM")
+        self.chk_notify_enable = QCheckBox("🔔 启用 Webhook 推送")
+        self.chk_push_threshold = QCheckBox("阈值告警推送")
+        self.chk_push_threshold.setChecked(True)
+        self.chk_push_report = QCheckBox("周报完成推送")
+        self.chk_push_report.setChecked(True)
+        for w in (
+            self.chk_sched_enable, self.cmb_sched_day, QLabel("时间:"), self.ed_sched_time,
+            self.chk_notify_enable, self.chk_push_threshold, self.chk_push_report,
+        ):
+            r_sched.addWidget(w)
+        r_sched.addStretch()
+        nl.addLayout(r_sched)
+
+        r_hook = QHBoxLayout()
+        self.cmb_notify_channel = QComboBox()
+        for ch_lbl, ch_key in (
+            ("飞书 (Feishu)", "feishu"),
+            ("企业微信 (WeCom)", "wecom"),
+            ("Telegram Bot", "telegram"),
+            ("自定义 JSON Webhook", "custom"),
+        ):
+            self.cmb_notify_channel.addItem(ch_lbl, ch_key)
+        self.ed_webhook_url = QLineEdit()
+        self.ed_webhook_url.setPlaceholderText("Webhook URL（Telegram 可填 Bot Token 或 sendMessage URL）")
+        self.ed_webhook_url.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
+        self.ed_tg_chat_id = QLineEdit()
+        self.ed_tg_chat_id.setPlaceholderText("TG Chat ID(仅TG)")
+        self.ed_tg_chat_id.setFixedWidth(135)
+        b_save_notify = QPushButton("保存定时/推送")
+        b_save_notify.clicked.connect(self._save_notify_ui)
+        b_test_notify = QPushButton("发送测试推送")
+        b_test_notify.clicked.connect(self._test_notify_push)
+        b_scan_alerts = QPushButton("扫描阈值告警")
+        b_scan_alerts.clicked.connect(self._scan_threshold_alerts_now)
+        r_hook.addWidget(self.cmb_notify_channel)
+        r_hook.addWidget(self.ed_webhook_url, 1)
+        r_hook.addWidget(self.ed_tg_chat_id)
+        r_hook.addWidget(b_save_notify)
+        r_hook.addWidget(b_test_notify)
+        r_hook.addWidget(b_scan_alerts)
+        nl.addLayout(r_hook)
+        lay.addWidget(card_notify)
+        self._load_saved_notify_ui()
+
         card_api = QFrame()
         card_api.setObjectName("Card")
         al = QHBoxLayout(card_api)
@@ -133,6 +192,78 @@ class SettingsPage(QWidget):
         self.model_upd_log = QPlainTextEdit()
         self.model_upd_log.setReadOnly(True)
         lay.addWidget(self.model_upd_log, 1)
+
+    def _load_saved_notify_ui(self) -> None:
+        from ia_desktop.notify.webhook import load_notify_config
+
+        cfg = load_notify_config()
+        self.chk_sched_enable.setChecked(bool(cfg.get("schedule_enabled")))
+        wday = int(cfg.get("schedule_weekday", 5))
+        for i in range(self.cmb_sched_day.count()):
+            if self.cmb_sched_day.itemData(i) == wday:
+                self.cmb_sched_day.setCurrentIndex(i)
+                break
+        self.ed_sched_time.setText(str(cfg.get("schedule_time") or "08:30"))
+        self.chk_notify_enable.setChecked(bool(cfg.get("enabled")))
+        self.chk_push_threshold.setChecked(bool(cfg.get("push_on_threshold", True)))
+        self.chk_push_report.setChecked(bool(cfg.get("push_on_report", True)))
+        ch = str(cfg.get("channel") or "feishu")
+        for i in range(self.cmb_notify_channel.count()):
+            if self.cmb_notify_channel.itemData(i) == ch:
+                self.cmb_notify_channel.setCurrentIndex(i)
+                break
+        self.ed_webhook_url.setText(str(cfg.get("webhook_url") or ""))
+        self.ed_tg_chat_id.setText(str(cfg.get("telegram_chat_id") or ""))
+
+    def collect_notify_cfg(self) -> dict[str, Any]:
+        return {
+            "enabled": self.chk_notify_enable.isChecked(),
+            "channel": str(self.cmb_notify_channel.currentData() or "feishu"),
+            "webhook_url": self.ed_webhook_url.text().strip(),
+            "telegram_chat_id": self.ed_tg_chat_id.text().strip(),
+            "push_on_threshold": self.chk_push_threshold.isChecked(),
+            "push_on_report": self.chk_push_report.isChecked(),
+            "schedule_enabled": self.chk_sched_enable.isChecked(),
+            "schedule_weekday": int(self.cmb_sched_day.currentData() if self.cmb_sched_day.currentData() is not None else 5),
+            "schedule_time": self.ed_sched_time.text().strip() or "08:30",
+        }
+
+    def _save_notify_ui(self) -> None:
+        from ia_desktop.notify.webhook import save_notify_config
+
+        saved = save_notify_config(self.collect_notify_cfg())
+        self.model_upd_log.appendPlainText(
+            f"✅ 定时与推送配置已保存: 定时={'开启' if saved['schedule_enabled'] else '关闭'} ({saved['schedule_time']}), "
+            f"推送={'开启' if saved['enabled'] else '关闭'} ({saved['channel']})"
+        )
+
+    def _test_notify_push(self) -> None:
+        from ia_desktop.notify.webhook import evaluate_threshold_alerts, save_notify_config, send_webhook_notification
+
+        ncfg = save_notify_config(self.collect_notify_cfg())
+
+        def _push_job() -> str:
+            alerts = evaluate_threshold_alerts()
+            alert_lines = "\n".join(f"- {a['message']}" for a in alerts) if alerts else "- 当前本地指标无触发阈值告警项"
+            res = send_webhook_notification(
+                "Investment Agent 推送通道测试",
+                f"桌面端 v{self.ctx.app_version} Webhook 连通性测试成功。\n\n**最新本地阈值扫描：**\n{alert_lines}",
+                cfg=ncfg,
+            )
+            return f"{'✅' if res.get('ok') else '❌'} {res.get('message')}"
+
+        self.ctx.run_bg("测试Webhook推送", _push_job, lambda out, err: self.model_upd_log.appendPlainText(err if err else out))
+
+    def _scan_threshold_alerts_now(self) -> None:
+        from ia_desktop.notify.webhook import evaluate_threshold_alerts
+
+        alerts = evaluate_threshold_alerts()
+        if not alerts:
+            self.model_upd_log.appendPlainText("🟢 阈值扫描完成：当前本地宏观与市场快照未触发信用利差/波动率告警（或尚未执行首次采集）。")
+            return
+        self.model_upd_log.appendPlainText(f"🔔 阈值扫描发现 {len(alerts)} 项关注/告警信号：")
+        for a in alerts:
+            self.model_upd_log.appendPlainText(f"  {a['message']}")
 
     def _on_provider_combo_changed(self, idx: int) -> None:
         if 0 <= idx < len(PROVIDER_UI_ITEMS):
