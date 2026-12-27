@@ -73,7 +73,7 @@ def _run_self_test() -> int:
             "ia_desktop.llm.server",
             "ia_desktop.net.http_client",
             "ia_desktop.net.transport",
-            "ia_desktop.sources.central_banks",
+            "ia_desktop.sources.central_banks", "ia_desktop.sources.bundesbank_compat",
             "ia_desktop.sources.pipeline",
             "ia_desktop.ui.main_window",
             "ia_desktop.update.manager",

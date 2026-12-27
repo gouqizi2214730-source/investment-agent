@@ -33,16 +33,18 @@ _SSE_MARGIN_CACHE: dict[str, tuple[float, float]] = {}  # ymd -> (rzye_yuan, rqy
 _AGGREGATE_MARGIN_DATES: set[str] = set()  # ymd where SSE wrapper already returned all-market total
 _MARGIN_TOTAL_CACHE: tuple[float, dict[str, dict[str, Any]]] | None = None
 _UNIT_FIX_LOGGED: bool = False
+_SZSE_NET_FAILED: bool = False
 
 
 def reset_cn_datacenter_state() -> None:
     """Clear in-memory caches and SSE/SZSE margin coordination markers."""
-    global _MARGIN_TOTAL_CACHE, _UNIT_FIX_LOGGED
+    global _MARGIN_TOTAL_CACHE, _UNIT_FIX_LOGGED, _SZSE_NET_FAILED
     with _LOCK:
         _SSE_MARGIN_CACHE.clear()
         _AGGREGATE_MARGIN_DATES.clear()
         _MARGIN_TOTAL_CACHE = None
         _UNIT_FIX_LOGGED = False
+        _SZSE_NET_FAILED = False
 
 
 def _safe_print(msg: str) -> None:
@@ -423,11 +425,12 @@ def wrap_margin_szse(
     """Wrap ``ak.stock_margin_szse`` to fix 亿元→元 unit mismatch and fall back to ``datacenter-web``."""
 
     def _wrapped(*args: Any, **kwargs: Any) -> Any:
-        global _UNIT_FIX_LOGGED
+        global _UNIT_FIX_LOGGED, _SZSE_NET_FAILED
         raw_date = kwargs.get("date") if "date" in kwargs else (args[0] if args else "")
         ymd = _norm_ymd(raw_date)
         with _LOCK:
             is_agg = bool(ymd and ymd in _AGGREGATE_MARGIN_DATES)
+            skip_direct = bool(is_default and _SZSE_NET_FAILED)
         if is_agg:
             import pandas as pd
 
@@ -436,11 +439,16 @@ def wrap_margin_szse(
 
         err: Exception | None = None
         df = None
-        if callable(orig_fn):
+        if callable(orig_fn) and not skip_direct:
             try:
                 df = orig_fn(*args, **kwargs)
             except Exception as exc:
                 err = exc
+                if isinstance(exc, OSError):
+                    with _LOCK:
+                        _SZSE_NET_FAILED = True
+        elif skip_direct:
+            err = ConnectionError("SZSE direct endpoint circuit open")
 
         if df is not None and hasattr(df, "columns") and len(df) > 0:
             fixed_df, scaled = normalize_szse_margin_df(df)

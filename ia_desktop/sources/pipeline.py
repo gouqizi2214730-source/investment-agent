@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import sys
 import threading
 import time
@@ -97,6 +98,37 @@ DEFAULT_WEEKLY_STEPS: tuple[PipelineStepDef, ...] = (
 )
 
 
+_DEFAULT_STEP_TIMEOUTS: dict[str, float] = {s.script: s.timeout_sec for s in DEFAULT_WEEKLY_STEPS}
+_TUSHARE_SKIP_MARKERS: tuple[str, ...] = (
+    "Tushare未配置",
+    "Tushare Token 已清空",
+    "Tushare token 无效或已清空",
+)
+_TQDM_BAR_RE = re.compile(r"\d+%\|[█▏▎▍▌▋▊▉ ]*\|")
+
+
+class CollectorLogSanitizer:
+    """Collapse repetitive no-Tushare false ``❌`` lines, tqdm bars, and direct-route proxy warnings."""
+
+    def __init__(self, *, direct_route_ok: bool = True) -> None:
+        self._direct_route_ok = direct_route_ok
+        self._tushare_announced = False
+
+    def filter_line(self, line: str) -> str | None:
+        if not line or not line.strip():
+            return None
+        if _TQDM_BAR_RE.search(line):
+            return None
+        if any(mk in line for mk in _TUSHARE_SKIP_MARKERS):
+            if self._tushare_announced:
+                return None
+            self._tushare_announced = True
+            return "  ℹ️ 未配置 Tushare，已启用免费多源通道（同花顺/腾讯/东财/蛋卷/人民银行官网）"
+        if "⚠️ 本地代理不在线,尝试直连" in line and self._direct_route_ok:
+            return "ℹ️ 当前使用直连线路采集境外数据源"
+        return line
+
+
 def _eval_simple_list_expr(node: ast.AST, env: dict[str, list[str]]) -> list[str]:
     if isinstance(node, ast.List):
         return [str(elt.value) for elt in node.elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str)]
@@ -140,11 +172,7 @@ def discover_weekly_steps(root: Path | None = None) -> list[PipelineStepDef]:
                             if not isinstance(s_name, str) or not isinstance(s_script, str) or not isinstance(s_crit, bool):
                                 continue
                             deps = tuple(_eval_simple_list_expr(item.elts[3], list_env)) if len(item.elts) >= 4 else ()
-                            timeout = 180.0 if s_crit else 105.0
-                            if s_script == "china_market_collector.py":
-                                timeout = 900.0
-                            elif s_script in ("macro_scorecard.py", "correlation_calculator.py", "data_assembler.py", "data_validator.py", "data_retention.py"):
-                                timeout = 120.0
+                            timeout = _DEFAULT_STEP_TIMEOUTS.get(s_script, 180.0 if s_crit else 120.0)
                             parsed.append(PipelineStepDef(s_name, s_script, s_crit, deps, timeout))
                         if len(parsed) >= 5:
                             return parsed
@@ -331,6 +359,14 @@ def run_report_generator(
     import os
 
     base = root or engine_root_dir()
+    try:
+        from ia_desktop.core.validator_compat import quarantine_truncated_formal_reports
+
+        for msg in quarantine_truncated_formal_reports(weekly_output_dir(base)):
+            if on_line is not None:
+                on_line(f"🛠️ [report-hygiene] {msg}")
+    except Exception:
+        pass
     cmd = build_script_command("scripts/report_generator.py", root=base)
     child_env = {**os.environ, "IA_SMALL_WINDOW_TWO_STAGE": "1" if two_stage_small_window else "0"}
     res = run_streaming_process(
@@ -538,9 +574,12 @@ def run_weekly_pipeline(
         cmd = build_script_command(script_rel, *extra_args, root=base)
         _log(f"\n▶ [{step.name}] 开始执行 ({step.script}, 超时上限 {int(step.timeout_sec)}s)")
 
+        sanitizer = CollectorLogSanitizer(direct_route_ok=bool(transport.route_for_host("fred.stlouisfed.org")))
+
         def _prefixed_line(line: str) -> None:
-            if line:
-                _log(f"  [{step.script[:-3]}] {line}")
+            cleaned = sanitizer.filter_line(line)
+            if cleaned:
+                _log(f"  [{step.script[:-3]}] {cleaned}")
 
         res = run_streaming_process(
             cmd,

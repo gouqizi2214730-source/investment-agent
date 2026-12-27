@@ -11,6 +11,7 @@ import glob
 import json
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -20,6 +21,7 @@ from ia_desktop.core.storage import atomic_write_json, read_json_file
 from ia_desktop.sources import cn_datacenter as cndc
 
 DEFAULT_EM_PUSH2_ULIST = "https://push2.eastmoney.com/api/qt/ulist.np/get"
+DEFAULT_TENCENT_SQT_BASE = "https://qt.gtimg.cn/q="
 DEFAULT_PBOC_OMO_INDEX = "http://www.pbc.gov.cn/zhengcehuobisi/125207/125213/125431/125475/index.html"
 DEFAULT_PBOC_ORIGIN = "http://www.pbc.gov.cn"
 
@@ -31,7 +33,7 @@ MAJOR_INDUSTRY_SECIDS: tuple[str, ...] = (
     "90.BK0464", "90.BK0451", "90.BK0480", "90.BK0545", "90.BK0456",
 )
 
-# 6 flagship broad-base A-share ETFs
+# 6 flagship broad-base A-share ETFs (EastMoney secids + Tencent SQT symbols)
 BROAD_ETF_SECIDS: tuple[str, ...] = (
     "1.510300",  # 沪深300ETF
     "1.510050",  # 上证50ETF
@@ -39,6 +41,14 @@ BROAD_ETF_SECIDS: tuple[str, ...] = (
     "1.512100",  # 中证1000ETF
     "1.588000",  # 科创50ETF
     "0.159915",  # 创业板ETF
+)
+BROAD_ETF_SQT_CODES: tuple[str, ...] = (
+    "sh510300",
+    "sh510050",
+    "sh510500",
+    "sh512100",
+    "sh588000",
+    "sz159915",
 )
 
 _PBOC_LINK_RE = re.compile(r'href="(/zhengcehuobisi/125207/125213/125431/125475/\d+/index\.html)"')
@@ -129,6 +139,58 @@ def parse_market_breadth(payload: Any) -> dict[str, Any] | None:
     }
 
 
+def parse_tencent_market_breadth(raw_text: str) -> dict[str, Any] | None:
+    """Parse SSE + SZSE advancer/decliner breadth from Tencent ``qt.gtimg.cn/q=s_sh000001,s_sz399001,bkqtRank_A_sh,bkqtRank_A_sz``."""
+    kv: dict[str, list[str]] = {}
+    for raw_line in (raw_text or "").splitlines():
+        line = raw_line.strip()
+        if "=" not in line:
+            continue
+        lhs, rhs = line.split("=", 1)
+        kv[lhs.strip()] = rhs.strip().strip(";").strip('"').split("~")
+    r_sh = kv.get("v_bkqtRank_A_sh") or []
+    r_sz = kv.get("v_bkqtRank_A_sz") or []
+    if len(r_sh) < 6 or len(r_sz) < 6:
+        return None
+    sh_adv, sh_flat, sh_dec = cndc._finite_float(r_sh[2]), cndc._finite_float(r_sh[3]), cndc._finite_float(r_sh[4])
+    sz_adv, sz_flat, sz_dec = cndc._finite_float(r_sz[2]), cndc._finite_float(r_sz[3]), cndc._finite_float(r_sz[4])
+    if None in (sh_adv, sh_flat, sh_dec, sz_adv, sz_flat, sz_dec):
+        return None
+
+    def _idx_meta(key: str, default_name: str, adv: float, dec: float, flat: float) -> dict[str, Any]:
+        fs = kv.get(key) or []
+        turn_wan = cndc._finite_float(fs[7]) if len(fs) > 7 else None
+        return {
+            "name": fs[1].strip() if len(fs) > 1 and fs[1].strip() else default_name,
+            "close": cndc._finite_float(fs[3]) if len(fs) > 3 else None,
+            "pct_chg": cndc._finite_float(fs[5]) if len(fs) > 5 else None,
+            "turnover_yi": round(turn_wan / 1e4, 2) if turn_wan is not None else None,
+            "advancers": int(adv),
+            "decliners": int(dec),
+            "unchanged": int(flat),
+        }
+
+    sh_obj = _idx_meta("v_s_sh000001", "上证指数", float(sh_adv), float(sh_dec), float(sh_flat))
+    sz_obj = _idx_meta("v_s_sz399001", "深证成指", float(sz_adv), float(sz_dec), float(sz_flat))
+    tot_adv = sh_obj["advancers"] + sz_obj["advancers"]
+    tot_dec = sh_obj["decliners"] + sz_obj["decliners"]
+    tot_flat = sh_obj["unchanged"] + sz_obj["unchanged"]
+    tot_all = tot_adv + tot_dec + tot_flat
+    if tot_all <= 0:
+        return None
+    return {
+        "sh": sh_obj,
+        "sz": sz_obj,
+        "total_advancers": tot_adv,
+        "total_decliners": tot_dec,
+        "total_unchanged": tot_flat,
+        "total_active": tot_all,
+        "adv_pct": round(tot_adv * 100.0 / tot_all, 2),
+        "adv_dec_ratio": round(tot_adv / tot_dec, 3) if tot_dec > 0 else None,
+        "source": "tencent_sqt_breadth",
+    }
+
+
 def parse_sector_flows(payload: Any) -> dict[str, Any] | None:
     """Parse industry board main-force net inflows (`f62` CNY -> 亿元) sorted descending."""
     rows: list[dict[str, Any]] = []
@@ -191,6 +253,54 @@ def parse_etf_flows(payload: Any) -> dict[str, Any] | None:
         "total_market_cap_yi": round(sum(cap_vals), 2) if cap_vals else None,
         "etfs": rows,
         "source": "eastmoney_ulist_etf",
+    }
+
+
+def parse_tencent_etf_quotes(raw_text: str) -> dict[str, Any] | None:
+    """Parse Tencent ``qt.gtimg.cn`` batch ETF quotes (``v_sh510300="..."``) with official fund shares."""
+    rows: list[dict[str, Any]] = []
+    for raw_line in (raw_text or "").splitlines():
+        line = raw_line.strip()
+        if "=" not in line:
+            continue
+        _lhs, rhs = line.split("=", 1)
+        fs = rhs.strip().strip(";").strip('"').split("~")
+        if len(fs) < 46:
+            continue
+        name = fs[1].strip()
+        code = fs[2].strip()
+        price = cndc._finite_float(fs[3])
+        if not code or not name or price is None or price <= 0:
+            continue
+        pct = cndc._finite_float(fs[32])
+        amt_wan = cndc._finite_float(fs[37])
+        mcap_yi = cndc._finite_float(fs[45])
+        shares_raw = cndc._finite_float(fs[72]) if len(fs) > 72 else None
+        if shares_raw is not None and shares_raw > 0:
+            shares_yi: float | None = round(shares_raw / 1e8, 2)
+        elif mcap_yi is not None and mcap_yi > 0:
+            shares_yi = round(mcap_yi / price, 2)
+        else:
+            shares_yi = None
+        rows.append({
+            "code": code,
+            "name": name,
+            "price": round(price, 4),
+            "pct_chg": round(pct, 2) if pct is not None else None,
+            "turnover_yi": round(amt_wan / 1e4, 2) if amt_wan is not None else None,
+            "market_cap_yi": round(mcap_yi, 2) if mcap_yi is not None else None,
+            "est_shares_yi": shares_yi,
+            "net_main_inflow_yi": None,
+        })
+    if not rows:
+        return None
+    cap_vals = [r["market_cap_yi"] for r in rows if r["market_cap_yi"] is not None]
+    return {
+        "count": len(rows),
+        "total_net_main_inflow_yi": None,
+        "total_market_cap_yi": round(sum(cap_vals), 2) if cap_vals else None,
+        "etfs": rows,
+        "source": "tencent_sqt_etf",
     }
 
 
@@ -292,23 +402,32 @@ def parse_pboc_omo_article(html_or_text: str) -> list[dict[str, Any]]:
 
 def fetch_pboc_omo_operations(
     *,
-    max_articles: int = 8,
+    max_articles: int = 3,
     text_fetcher: Callable[[str], str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Fetch recent PBOC OMO announcements and return sorted reverse-repo operations."""
-    get_txt = text_fetcher or (lambda u: _default_fetch_text(u, referer=DEFAULT_PBOC_ORIGIN, timeout=8.0))
+    """Fetch recent PBOC OMO announcements concurrently and return sorted reverse-repo operations."""
+    get_txt = text_fetcher or (lambda u: _default_fetch_text(u, referer=DEFAULT_PBOC_ORIGIN, timeout=6.0))
     idx_html = get_txt(DEFAULT_PBOC_OMO_INDEX)
     links: list[str] = []
     for lk in _PBOC_LINK_RE.findall(idx_html or ""):
         if lk not in links:
             links.append(lk)
+    target_urls = [f"{DEFAULT_PBOC_ORIGIN}{lk}" for lk in links[: max(1, int(max_articles))]]
     ops: list[dict[str, Any]] = []
-    for lk in links[: max(1, int(max_articles))]:
-        try:
-            art_html = get_txt(f"{DEFAULT_PBOC_ORIGIN}{lk}")
-            ops.extend(parse_pboc_omo_article(art_html))
-        except Exception:
-            continue
+    if text_fetcher is None and len(target_urls) > 1:
+        with ThreadPoolExecutor(max_workers=min(3, len(target_urls))) as pool:
+            futs = [pool.submit(get_txt, u) for u in target_urls]
+            for fut in futs:
+                try:
+                    ops.extend(parse_pboc_omo_article(fut.result()))
+                except Exception:
+                    continue
+    else:
+        for u in target_urls:
+            try:
+                ops.extend(parse_pboc_omo_article(get_txt(u)))
+            except Exception:
+                continue
     ops.sort(key=lambda r: (r["date"], r["tenor"]))
     return ops
 
@@ -320,8 +439,9 @@ def collect_cn_extended_snapshot(
     text_fetcher: Callable[[str], str] | None = None,
     cached_omo_ops: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Collect all 5 extended CN market & macro liquidity sections with isolated fault tolerance."""
-    get_json = json_fetcher or (lambda u: cndc._default_fetch_json(u, timeout=10.0))
+    """Collect all 5 extended CN market & macro liquidity sections concurrently with dual-source ETF fallback."""
+    get_json = json_fetcher or (lambda u: cndc._default_fetch_json(u, timeout=6.0))
+    get_txt = text_fetcher or (lambda u: _default_fetch_text(u, referer="https://gu.qq.com/", timeout=6.0))
     out: dict[str, Any] = {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "breadth": None,
@@ -331,56 +451,97 @@ def collect_cn_extended_snapshot(
         "pboc_omo": None,
         "errors": {},
     }
-    # 1. Market breadth (SSE + SZSE)
-    try:
-        u_b = f"{DEFAULT_EM_PUSH2_ULIST}?fltt=2&secids=1.000001,0.399001&fields=f12,f14,f2,f3,f6,f104,f105,f106"
-        out["breadth"] = parse_market_breadth(get_json(u_b))
-    except Exception as exc:
-        out["errors"]["breadth"] = f"{type(exc).__name__}: {str(exc)[:120]}"
 
-    # 2. 20 Major industry sector moneyflows
-    try:
-        u_s = f"{DEFAULT_EM_PUSH2_ULIST}?fltt=2&secids={','.join(MAJOR_INDUSTRY_SECIDS)}&fields=f12,f14,f2,f3,f6,f62,f184"
-        out["sector_flows"] = parse_sector_flows(get_json(u_s))
-    except Exception as exc:
-        out["errors"]["sector_flows"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+    def _job_breadth() -> None:
+        em_err = ""
+        try:
+            u_b = f"{DEFAULT_EM_PUSH2_ULIST}?fltt=2&secids=1.000001,0.399001&fields=f12,f14,f2,f3,f6,f104,f105,f106"
+            parsed = parse_market_breadth(get_json(u_b))
+            if parsed:
+                out["breadth"] = parsed
+                return
+        except Exception as exc:
+            em_err = f"{type(exc).__name__}: {str(exc)[:80]}"
+        try:
+            sqt_b_url = f"{DEFAULT_TENCENT_SQT_BASE}s_sh000001,s_sz399001,bkqtRank_A_sh,bkqtRank_A_sz"
+            sqt_b = parse_tencent_market_breadth(get_txt(sqt_b_url))
+            if sqt_b:
+                out["breadth"] = sqt_b
+                return
+        except Exception as sqt_exc:
+            out["errors"]["breadth"] = f"em({em_err or 'empty'}); tencent({type(sqt_exc).__name__}: {str(sqt_exc)[:80]})"
+            return
+        if em_err:
+            out["errors"]["breadth"] = em_err
 
-    # 3. 6 Flagship broad-base ETFs
-    try:
-        u_e = f"{DEFAULT_EM_PUSH2_ULIST}?fltt=2&secids={','.join(BROAD_ETF_SECIDS)}&fields=f12,f14,f2,f3,f6,f20,f62"
-        out["etf_flows"] = parse_etf_flows(get_json(u_e))
-    except Exception as exc:
-        out["errors"]["etf_flows"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+    def _job_sectors() -> None:
+        try:
+            u_s = f"{DEFAULT_EM_PUSH2_ULIST}?fltt=2&secids={','.join(MAJOR_INDUSTRY_SECIDS)}&fields=f12,f14,f2,f3,f6,f62,f184"
+            out["sector_flows"] = parse_sector_flows(get_json(u_s))
+        except Exception as exc:
+            out["errors"]["sector_flows"] = f"{type(exc).__name__}: {str(exc)[:120]}"
 
-    # 4. CGB yield curve & China-US 10Y spread
-    try:
-        u_t = cndc.build_datacenter_url(
-            "RPTA_WEB_TREASURYYIELD",
-            columns="ALL",
-            sort_column="SOLAR_DATE",
-            page_size=5,
-            base_url=cndc._base_url(cfg),
-        )
-        out["bond_spreads"] = parse_treasury_spreads(get_json(u_t))
-    except Exception as exc:
-        out["errors"]["bond_spreads"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+    def _job_etfs() -> None:
+        em_err = ""
+        try:
+            u_e = f"{DEFAULT_EM_PUSH2_ULIST}?fltt=2&secids={','.join(BROAD_ETF_SECIDS)}&fields=f12,f14,f2,f3,f6,f20,f62"
+            parsed = parse_etf_flows(get_json(u_e))
+            if parsed:
+                out["etf_flows"] = parsed
+                return
+        except Exception as exc:
+            em_err = f"{type(exc).__name__}: {str(exc)[:80]}"
+        # Automatic fallback to Tencent SQT batch quote when EastMoney push2 returns 502 / timeout
+        try:
+            sqt_url = f"{DEFAULT_TENCENT_SQT_BASE}{','.join(BROAD_ETF_SQT_CODES)}"
+            sqt_parsed = parse_tencent_etf_quotes(get_txt(sqt_url))
+            if sqt_parsed:
+                out["etf_flows"] = sqt_parsed
+                return
+        except Exception as sqt_exc:
+            out["errors"]["etf_flows"] = f"em({em_err or 'empty'}); tencent({type(sqt_exc).__name__}: {str(sqt_exc)[:80]})"
+            return
+        if em_err:
+            out["errors"]["etf_flows"] = em_err
 
-    # 5. PBOC Open Market Operations (7D & Overnight)
-    try:
-        ops = cached_omo_ops if cached_omo_ops is not None else fetch_pboc_omo_operations(text_fetcher=text_fetcher)
-        if ops:
-            by_tenor: dict[str, dict[str, Any]] = {}
-            for op in ops:
-                by_tenor[op["tenor"]] = op
-            out["pboc_omo"] = {
-                "latest": ops[-1],
-                "latest_7d": by_tenor.get("7D"),
-                "latest_overnight": by_tenor.get("ON"),
-                "recent_count": len(ops),
-                "source": "pboc_pbc_gov_cn",
-            }
-    except Exception as exc:
-        out["errors"]["pboc_omo"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+    def _job_bonds() -> None:
+        try:
+            u_t = cndc.build_datacenter_url(
+                "RPTA_WEB_TREASURYYIELD",
+                columns="ALL",
+                sort_column="SOLAR_DATE",
+                page_size=5,
+                base_url=cndc._base_url(cfg),
+            )
+            out["bond_spreads"] = parse_treasury_spreads(get_json(u_t))
+        except Exception as exc:
+            out["errors"]["bond_spreads"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+
+    def _job_omo() -> None:
+        try:
+            ops = cached_omo_ops if cached_omo_ops is not None else fetch_pboc_omo_operations(text_fetcher=text_fetcher)
+            if ops:
+                by_tenor: dict[str, dict[str, Any]] = {}
+                for op in ops:
+                    by_tenor[op["tenor"]] = op
+                out["pboc_omo"] = {
+                    "latest": ops[-1],
+                    "latest_7d": by_tenor.get("7D"),
+                    "latest_overnight": by_tenor.get("ON"),
+                    "recent_count": len(ops),
+                    "source": "pboc_pbc_gov_cn",
+                }
+        except Exception as exc:
+            out["errors"]["pboc_omo"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+
+    jobs = (_job_breadth, _job_sectors, _job_etfs, _job_bonds, _job_omo)
+    if json_fetcher is None and text_fetcher is None:
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            for fut in [pool.submit(fn) for fn in jobs]:
+                fut.result()
+    else:
+        for fn in jobs:
+            fn()
 
     return out
 

@@ -1154,8 +1154,46 @@ def _event_output_flags(ev: Any) -> tuple[bool, bool, str | None]:
     return bool(content and str(content).strip()), bool(reasoning), finish
 
 
+def _event_content_text(ev: Any) -> str:
+    """Extract raw string ``delta.content`` from a dict or OpenAI SDK streaming chunk."""
+    choices = ev.get("choices") if isinstance(ev, dict) else getattr(ev, "choices", None)
+    if not choices or not isinstance(choices, (list, tuple)):
+        return ""
+    c0 = choices[0]
+    if isinstance(c0, dict):
+        delta = c0.get("delta") or c0.get("message") or {}
+        val = delta.get("content") if isinstance(delta, dict) else None
+        return str(val) if isinstance(val, str) else ""
+    delta = getattr(c0, "delta", None) or getattr(c0, "message", None)
+    val = getattr(delta, "content", None) if delta is not None else None
+    return str(val) if isinstance(val, str) else ""
+
+
+_SECTION_7_HEADING_RE = re.compile(
+    r"(?:^|\n)\s*(?:#{1,4}\s*|\*{1,2})?(?:七|7)[、.\s）)]\s*[^\n]*(?:数据|来源|说明)",
+    re.M,
+)
+_ABRUPT_TAIL_RE = re.compile(
+    r"(?:[,，、:：；;+\-*/=<>（(\[「『“]|[A-Za-z\u4e00-\u9fff][0-9]+(?:\.[0-9]*)?)$"
+)
+
+
+def _needs_weekly_report_continuation(content_so_far: str) -> bool:
+    """Return True when a ``finish_reason=='length'`` weekly report output is missing Section 七 or cut mid-line."""
+    txt = (content_so_far or "").strip()
+    if not txt:
+        return False
+    if not _SECTION_7_HEADING_RE.search(txt):
+        return True
+    non_empty = [ln.strip() for ln in txt.splitlines() if ln.strip() and ln.strip() != "---"]
+    if not non_empty:
+        return True
+    last_ln = non_empty[-1]
+    return last_ln.startswith("#") or bool(_ABRUPT_TAIL_RE.search(last_ln))
+
+
 class _PrefetchedStream:
-    """Replay already-peeked leading SSE events and detect reasoning-only exhausted streams on EOF."""
+    """Replay already-peeked leading SSE events, detect reasoning-only exhaustion, and seamlessly continue length-truncated streams."""
 
     def __init__(
         self,
@@ -1164,12 +1202,18 @@ class _PrefetchedStream:
         raw: Any,
         *,
         on_reasoning_exhausted: Callable[[str | None], None] | None = None,
+        on_length_continue: Callable[[str], Any] | None = None,
+        max_continuations: int = 1,
     ) -> None:
         self._buffered = buffered
         self._idx = 0
         self._iter = remainder
         self._raw = raw
         self._on_reasoning_exhausted = on_reasoning_exhausted
+        self._on_length_continue = on_length_continue
+        self._max_continuations = max(0, int(max_continuations))
+        self._continuations_used = 0
+        self._content_parts: list[str] = []
         self._saw_content = False
         self._saw_reasoning = False
         self._finish_reason: str | None = None
@@ -1179,6 +1223,9 @@ class _PrefetchedStream:
 
     def _observe(self, ev: Any) -> None:
         has_content, has_reasoning, finish = _event_output_flags(ev)
+        piece = _event_content_text(ev)
+        if piece:
+            self._content_parts.append(piece)
         if has_content:
             self._saw_content = True
         if has_reasoning:
@@ -1212,6 +1259,24 @@ class _PrefetchedStream:
         try:
             item = next(self._iter)
         except StopIteration:
+            if (
+                self._finish_reason == "length"
+                and self._saw_content
+                and self._on_length_continue is not None
+                and self._continuations_used < self._max_continuations
+            ):
+                self._continuations_used += 1
+                next_raw = None
+                try:
+                    next_raw = self._on_length_continue("".join(self._content_parts))
+                except Exception:
+                    next_raw = None
+                if next_raw is not None:
+                    self._finish_reason = None
+                    _close_quietly(self._raw)
+                    self._raw = next_raw
+                    self._iter = iter(next_raw)
+                    return self.__next__()
             self._finalize()
             raise
         self._observe(item)
@@ -1263,6 +1328,7 @@ def _prime_stream(
     max_peek: int = 6,
     *,
     on_reasoning_exhausted: Callable[[str | None], None] | None = None,
+    on_length_continue: Callable[[str], Any] | None = None,
 ) -> Any:
     """Peek leading SSE frames so HTTP 200 SSE-embedded ``APIError`` triggers retry before returning."""
     it = iter(res)
@@ -1273,14 +1339,26 @@ def _prime_stream(
                 ev = next(it)
             except StopIteration:
                 _close_quietly(res)
-                return _PrefetchedStream(buffered, iter(()), res, on_reasoning_exhausted=on_reasoning_exhausted)
+                return _PrefetchedStream(
+                    buffered,
+                    iter(()),
+                    res,
+                    on_reasoning_exhausted=on_reasoning_exhausted,
+                    on_length_continue=on_length_continue,
+                )
             err_msg = _event_error_message(ev)
             if err_msg:
                 raise RuntimeError(err_msg)
             buffered.append(ev)
             if _event_has_output(ev):
                 break
-        return _PrefetchedStream(buffered, it, res, on_reasoning_exhausted=on_reasoning_exhausted)
+        return _PrefetchedStream(
+            buffered,
+            it,
+            res,
+            on_reasoning_exhausted=on_reasoning_exhausted,
+            on_length_continue=on_length_continue,
+        )
     except BaseException:
         _close_quietly(res)
         raise
@@ -1312,6 +1390,15 @@ def run_openai_create_with_guard(
         if _set_reasoning_effort(kwargs, wire_effort):
             norm_note = f" (由 {configured_effort} 规范化为 OpenAI 接口值)" if wire_effort != configured_effort else ""
             log_fn(f"  ℹ️ [llm-context-guard] 已按设置将 reasoning_effort 设为 {wire_effort}{norm_note}" + (f" (原 {prev_eff})" if prev_eff else ""))
+    elif is_local and _get_reasoning_effort(kwargs) == "low":
+        # Local GGUF engines (e.g. LM Studio with Qwen/Hermes) reject 'low' internally and silently
+        # fall back to full thinking ('on'), burning 6,000+ tokens across 16K/32K/64K windows and
+        # truncating content mid-sentence. Always default local 'auto' mode to 'none'.
+        if _set_reasoning_effort(kwargs, _DISABLE_REASONING_WIRE):
+            log_fn(
+                f"  ℹ️ [llm-context-guard] 本地推理端点自动将默认 reasoning_effort 从 low 切换为 {_DISABLE_REASONING_WIRE}，"
+                "将输出预算全部留给报告正文（如需开启思考可在设置页显式选择低/中/高）"
+            )
     elif model_key in _REASONING_EXHAUSTED_KEYS and _get_reasoning_effort(kwargs) not in ("off", "none", "on"):
         if _set_reasoning_effort(kwargs, _DISABLE_REASONING_WIRE):
             log_fn(f"  ℹ️ [llm-context-guard] 上次调用思考链耗尽正文预算，本次自动切换 reasoning_effort={_DISABLE_REASONING_WIRE}")
@@ -1342,6 +1429,7 @@ def run_openai_create_with_guard(
     template_kwargs_stripped = False
     stage1_done = False
     stage1_block = ""
+    known_ctx: int | None = None
     tried_efforts: set[str] = set()
     last_exc: Exception | None = None
 
@@ -1388,6 +1476,7 @@ def run_openai_create_with_guard(
     if is_local and isinstance(kwargs.get("messages"), list):
         probed_ctx = probe_local_context_length(base_url, str(kwargs.get("model") or ""))
         if probed_ctx is not None:
+            known_ctx = probed_ctx
             init_msgs = kwargs["messages"]
             init_chars = count_messages_chars(init_msgs)
             est_prompt_tok = max(1, int(init_chars / 1.55))
@@ -1406,13 +1495,7 @@ def run_openai_create_with_guard(
                 p_target_chars, p_clamped_max, _ = compute_prompt_budget(init_chars, p_info, init_max)
                 if p_clamped_max is not None and (init_max is None or p_clamped_max < init_max):
                     kwargs["max_tokens"] = p_clamped_max
-                eff_max0 = kwargs.get("max_tokens")
-                if (
-                    not configured_effort
-                    and isinstance(eff_max0, int)
-                    and eff_max0 <= _TIGHT_LOCAL_MAX_TOKENS
-                    and _get_reasoning_effort(kwargs) == "low"
-                ):
+                if not configured_effort and _get_reasoning_effort(kwargs) == "low":
                     _set_reasoning_effort(kwargs, _DISABLE_REASONING_WIRE)
                 if p_target_chars < init_chars:
                     suffix0 = _build_weekly_small_window_suffix() if probed_ctx <= 24576 else ""
@@ -1428,6 +1511,49 @@ def run_openai_create_with_guard(
                     f"  🔎 [context-probe] 探测到本地模型实际已加载上下文窗口={probed_ctx} tokens，"
                     f"已在首次请求前一步到位适配预算 (max_tokens={kwargs.get('max_tokens')}{tip})"
                 )
+
+    def _continue_truncated_weekly_stream(content_so_far: str) -> Any | None:
+        if orig_messages_for_weekly is None or not _needs_weekly_report_continuation(content_so_far):
+            return None
+        base_msgs = copy.deepcopy(kwargs["messages"]) if isinstance(kwargs.get("messages"), list) else []
+        if not base_msgs:
+            return None
+        cont_instruction = (
+            "上方周报因单次输出长度上限在末尾截断。请紧接截断处最后一个字符直接无缝续写剩余内容"
+            "（严禁重复已输出文字，严禁添加任何开场白或说明），仅引用上方数据包与锚点中的精确数字，"
+            "完整补齐剩余章节直至「### 七、数据与来源说明」收尾。"
+        )
+        cur_max_tok = kwargs.get("max_tokens") if isinstance(kwargs.get("max_tokens"), int) else 4096
+        cont_max = min(max(1536, cur_max_tok), 6144)
+        if known_ctx is not None and known_ctx >= MIN_REPORT_CONTEXT_TOKENS:
+            cont_max = min(4096, max(1536, int(known_ctx * 0.22)))
+            extra_tok = int((len(content_so_far) + len(cont_instruction)) / 1.45) + 384
+            avail_base_tok = max(1200, known_ctx - extra_tok - cont_max)
+            base_char_budget = int(avail_base_tok * 1.55)
+            if count_messages_chars(base_msgs) > base_char_budget:
+                c_res = compact_messages_to_budget(base_msgs, max(1600, base_char_budget - len(core_anchor_digest)))
+                base_msgs = _append_suffix_to_last_user(c_res.messages, core_anchor_digest)
+        cont_msgs = base_msgs + [
+            {"role": "assistant", "content": content_so_far},
+            {"role": "user", "content": cont_instruction},
+        ]
+        cont_kw = dict(kwargs)
+        cont_kw["messages"] = cont_msgs
+        cont_kw["max_tokens"] = cont_max
+        if isinstance(cont_kw.get("extra_body"), dict):
+            cont_kw["extra_body"] = dict(cont_kw["extra_body"])
+        if not reasoning_stripped and configured_effort not in ("on", "medium", "high", "xhigh"):
+            _set_reasoning_effort(cont_kw, _DISABLE_REASONING_WIRE)
+        log_fn(
+            f"  🔄 [llm-context-guard] 检测到周报输出触及 max_tokens 上限 (finish_reason=length，已生成 {len(content_so_far)} 字符，章节尚未完结)，"
+            f"正在自动无缝续写剩余章节 (max_tokens={cont_max})..."
+        )
+        try:
+            cont_res = call_fn(*call_args, **cont_kw)
+            return _prime_stream(cont_res)
+        except Exception as cont_exc:
+            log_fn(f"  ⚠️ [llm-context-guard] 自动续写跳过 ({type(cont_exc).__name__})")
+            return None
 
     def _mark_reasoning_exhausted(finish_reason: str | None) -> None:
         if configured_effort in ("on", "medium", "high", "xhigh"):
@@ -1465,7 +1591,11 @@ def run_openai_create_with_guard(
                 and hasattr(res, "__iter__")
             ):
                 from_stream = True
-                return _prime_stream(res, on_reasoning_exhausted=_mark_reasoning_exhausted)
+                return _prime_stream(
+                    res,
+                    on_reasoning_exhausted=_mark_reasoning_exhausted,
+                    on_length_continue=_continue_truncated_weekly_stream if orig_messages_for_weekly is not None else None,
+                )
             return res
         except Exception as exc:
             last_exc = exc
@@ -1507,6 +1637,8 @@ def run_openai_create_with_guard(
                     continue
                 raise
 
+            if overflow.context_limit is not None:
+                known_ctx = overflow.context_limit
             messages = kwargs.get("messages")
             if not isinstance(messages, list):
                 raise
@@ -1533,22 +1665,16 @@ def run_openai_create_with_guard(
                 kwargs["max_tokens"] = clamped_max
                 max_changed = True
 
-            # On local endpoints compacted into a tight output budget (<=5120), some GGUF models
-            # (e.g. Qwen/Hermes in LM Studio) silently map unsupported 'low' -> 'on' and burn
-            # the entire budget in reasoning_content. Switch 'low' -> 'none' (canonical OpenAI
-            # /v1/chat/completions wire value; literal 'off' is rejected with HTTP 400 by LM Studio).
             eff_max = kwargs.get("max_tokens")
             if (
                 is_local
                 and not configured_effort
                 and not reasoning_stripped
-                and isinstance(eff_max, int)
-                and eff_max <= _TIGHT_LOCAL_MAX_TOKENS
                 and _get_reasoning_effort(kwargs) == "low"
             ):
                 if _set_reasoning_effort(kwargs, _DISABLE_REASONING_WIRE):
                     log_fn(
-                        f"  ℹ️ [llm-context-guard] 本地模型紧凑窗口 (max_tokens={eff_max})，"
+                        f"  ℹ️ [llm-context-guard] 本地模型窗口 (max_tokens={eff_max})，"
                         f"已自动将 reasoning_effort 从 low 切换为 {_DISABLE_REASONING_WIRE} 以免思考链耗尽正文预算"
                     )
 

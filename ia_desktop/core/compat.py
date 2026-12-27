@@ -172,6 +172,17 @@ def _rewrite_url_arg(url_or_req: Any) -> Any:
     return url_or_req
 
 
+FAST_EXCHANGE_TIMEOUT: float = 6.0
+
+
+def _default_timeout_for_url(url_or_req: Any) -> float:
+    raw = url_or_req.full_url if isinstance(url_or_req, urllib.request.Request) else str(url_or_req or "")
+    low = raw.lower()
+    if "szse.cn" in low or "sse.com.cn" in low:
+        return FAST_EXCHANGE_TIMEOUT
+    return DEFAULT_NETWORK_TIMEOUT
+
+
 def patch_ssl_compat() -> None:
     """Ensure ``urllib.request.urlopen`` and ``requests.Session.request`` honor endpoint overrides, timeouts, and CA fallbacks."""
     if socket.getdefaulttimeout() is None:
@@ -190,11 +201,18 @@ def patch_ssl_compat() -> None:
             cadefault: bool = False,
             context: Any = None,
         ) -> Any:
+            raw_url = url.full_url if isinstance(url, urllib.request.Request) else (url if isinstance(url, str) else "")
+            if raw_url and "api.bundesbank.de/timeseries/rest/data/bbk01/" in raw_url.lower():
+                from ia_desktop.sources.bundesbank_compat import open_legacy_bundesbank_url
+
+                bbk_resp = open_legacy_bundesbank_url(raw_url)
+                if bbk_resp is not None:
+                    return bbk_resp
             url = _rewrite_url_arg(url)
             kwargs: dict[str, Any] = {}
             # Prevent infinite hangs when callers like feedparser.parse(url) omit timeout
             if timeout is ... or timeout is None:
-                kwargs["timeout"] = DEFAULT_NETWORK_TIMEOUT
+                kwargs["timeout"] = _default_timeout_for_url(url)
             else:
                 kwargs["timeout"] = timeout
             if context is not None:
@@ -222,7 +240,7 @@ def patch_ssl_compat() -> None:
                 url = _rewrite_url_arg(url)
                 # urllib3 resets socket timeout to None when callers like akshare omit timeout
                 if len(args) < 7 and kwargs.get("timeout") is None:
-                    kwargs["timeout"] = DEFAULT_NETWORK_TIMEOUT
+                    kwargs["timeout"] = _default_timeout_for_url(url)
                 return orig_sess_req(self, method, url, *args, **kwargs)
 
             setattr(_safe_session_request, "_ia_timeout_patched", True)

@@ -237,7 +237,7 @@ def _pboc_omo_rows_loader() -> list[str] | None:
     """Replacement for upstream ``_omo_rows_default`` reading official PBOC OMO notices."""
     global _OMO_OPS_CACHE
     try:
-        ops = cnext.fetch_pboc_omo_operations(max_articles=8)
+        ops = cnext.fetch_pboc_omo_operations(max_articles=3)
         _OMO_OPS_CACHE = ops
     except Exception as exc:
         cndc._safe_print(f"  [pboc-omo] 央行公开市场公告拉取异常 ({type(exc).__name__})，CN_OMO_7D 如实缺席")

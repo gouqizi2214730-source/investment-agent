@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import functools
 import json
 import math
 import os
@@ -195,6 +196,27 @@ def filter_prior_context_false_positives(mod: Any, report_text: str, anchors: di
     return kept
 
 
+_STRUCTURAL_ERROR_MARKERS: tuple[str, ...] = (
+    "报告结构严重残缺",
+    "报告篇幅异常偏短",
+    "报告尾部疑似异常截断",
+)
+
+_REQUIRED_REPORT_SECTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("一、全球宏观概览", re.compile(r"(?:^|\n)\s*(?:#{1,4}\s*|\*{1,2})?(?:一|1)[、.\s）)]\s*[^\n]*(?:宏观|经济体|概览)", re.M)),
+    ("二、全球资产概览", re.compile(r"(?:^|\n)\s*(?:#{1,4}\s*|\*{1,2})?(?:二|2)[、.\s）)]\s*[^\n]*(?:资产|市场)", re.M)),
+    ("三、本周重要变化", re.compile(r"(?:^|\n)\s*(?:#{1,4}\s*|\*{1,2})?(?:三|3)[、.\s）)]\s*[^\n]*(?:变化|变动)", re.M)),
+    ("四、跨经济体/跨资产比较", re.compile(r"(?:^|\n)\s*(?:#{1,4}\s*|\*{1,2})?(?:四|4)[、.\s）)]\s*[^\n]*(?:跨经济体|跨资产|比较)", re.M)),
+    ("五、研究性解释", re.compile(r"(?:^|\n)\s*(?:#{1,4}\s*|\*{1,2})?(?:五|5)[、.\s）)]\s*[^\n]*(?:解释|驱动)", re.M)),
+    ("六、后续观察", re.compile(r"(?:^|\n)\s*(?:#{1,4}\s*|\*{1,2})?(?:六|6)[、.\s）)]\s*[^\n]*(?:后续|观察|跟踪)", re.M)),
+    ("七、数据与来源说明", re.compile(r"(?:^|\n)\s*(?:#{1,4}\s*|\*{1,2})?(?:七|7)[、.\s）)]\s*[^\n]*(?:数据|来源|说明)", re.M)),
+)
+_MID_TOKEN_TAIL_RE = re.compile(
+    r"(?:[,，、:：；;+\-*/=<>（(\[「『“]|[A-Za-z\u4e00-\u9fff][0-9]+(?:\.[0-9]*)?)$"
+)
+_FORMAL_REPORT_NAME_RE = re.compile(r"^weekly_report_(\d{8})\.md$")
+
+
 def is_fail_level_warning(w: Any) -> bool:
     s = str(w or "").lstrip()
     return s.startswith("❌") or s.startswith("🚨")
@@ -202,7 +224,84 @@ def is_fail_level_warning(w: Any) -> bool:
 
 def _is_repairable_warning(w: Any) -> bool:
     s = str(w or "").lstrip()
+    if any(mk in s for mk in _STRUCTURAL_ERROR_MARKERS):
+        return False
     return is_fail_level_warning(s) or ("A股口径" in s)
+
+
+def _strip_report_chrome(report_text: str) -> str:
+    prose = re.sub(r"<!--.*?-->", "", report_text or "", flags=re.DOTALL)
+    deg_idx = prose.find("> ⚠️ **数据质量降级披露(自动追加)**")
+    if deg_idx >= 0:
+        prose = prose[:deg_idx]
+    return prose.strip()
+
+
+def check_report_structural_completeness(report_text: str, *, min_chars: int = 1400) -> list[str]:
+    """Return FAIL-level ``🚨`` errors when an LLM narrative weekly report is truncated or missing core sections."""
+    raw = report_text or ""
+    if "> 生成模式: data-only" in raw or "## 数据与来源说明(data-only)" in raw:
+        return []
+    prose = _strip_report_chrome(raw)
+    errors: list[str] = []
+    missing = [label for label, pat in _REQUIRED_REPORT_SECTIONS if not pat.search(prose)]
+    if len(missing) >= 2 or "七、数据与来源说明" in missing:
+        errors.append(
+            f"🚨 报告结构严重残缺(疑似输出截断): 缺失核心章节[{', '.join(missing)}]，拒绝作为正式周报发布"
+        )
+    if len(prose) < min_chars:
+        errors.append(
+            f"🚨 报告篇幅异常偏短({len(prose)}字符 < {min_chars}字符完整度门限)，疑似输出截断，拒绝作为正式周报发布"
+        )
+    prose_lines = [ln.strip() for ln in prose.splitlines() if ln.strip() and ln.strip() != "---"]
+    if prose_lines:
+        last_ln = prose_lines[-1]
+        if last_ln.startswith("#") or _MID_TOKEN_TAIL_RE.search(last_ln):
+            tail_snip = last_ln[-36:]
+            errors.append(
+                f'🚨 报告尾部疑似异常截断(末行未完结: "{tail_snip}")，拒绝作为正式周报发布'
+            )
+    return errors
+
+
+def quarantine_truncated_formal_reports(weekly_dir: Path | str) -> list[str]:
+    """Isolate previously published truncated narrative reports (e.g. <2200-char half-drafts) so they never pollute ``load_previous_report``."""
+    wdir = Path(weekly_dir)
+    if not wdir.is_dir():
+        return []
+    actions: list[str] = []
+    for p in sorted(wdir.iterdir()):
+        if not p.is_file() or p.is_symlink():
+            continue
+        m = _FORMAL_REPORT_NAME_RE.match(p.name)
+        if not m:
+            continue
+        ymd = m.group(1)
+        try:
+            text = p.read_text(encoding="utf-8")
+        except Exception:
+            continue
+        if "> 生成模式: data-only" in text or "## 数据与来源说明(data-only)" in text:
+            continue
+        prose = _strip_report_chrome(text)
+        struct_errs = check_report_structural_completeness(text)
+        if not struct_errs or len(prose) >= 2200:
+            continue
+        dst_md = wdir / f"weekly_report_{ymd}_UNVALIDATED.md"
+        if dst_md.exists():
+            dst_md = wdir / f"weekly_report_{ymd}_TRUNCATED_UNVALIDATED.md"
+        status_p = wdir / f"report_status_{ymd}.json"
+        dst_st = wdir / f"report_status_{ymd}_UNVALIDATED.json"
+        try:
+            os.replace(p, dst_md)
+            if status_p.is_file():
+                os.replace(status_p, dst_st)
+            actions.append(
+                f"已自动隔离历史截断残稿 {p.name} ({len(prose)} 字符 -> {dst_md.name})，避免污染「上期报告摘要」"
+            )
+        except OSError:
+            continue
+    return actions
 
 
 def parse_surgical_patches(reply_text: str) -> list[tuple[str, str]]:
@@ -299,14 +398,17 @@ def _default_repair_llm_call(system_prompt: str, user_prompt: str) -> str:
     cfg = resolve_llm_config(reasoning_effort="none")
     if not cfg.get("complete"):
         return ""
-    return chat_completion(
-        prompt=user_prompt,
-        system_prompt=system_prompt,
+    res = chat_completion(
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
         config=cfg,
         temperature=0.0,
         max_tokens=1200,
         timeout=120,
     )
+    return str(res.get("content") or "") if isinstance(res, dict) else str(res or "")
 
 
 def attempt_gate_b_self_repair(
@@ -329,6 +431,8 @@ def attempt_gate_b_self_repair(
         or os.environ.get("IA_GATE_B_AUTO_REPAIR", "1").strip() == "0"
         or p_str in _REPAIRED_CANDIDATES
     ):
+        return warnings
+    if any(any(mk in str(w) for mk in _STRUCTURAL_ERROR_MARKERS) for w in warnings):
         return warnings
     repairable = [str(w) for w in warnings if _is_repairable_warning(w)]
     if not repairable or len(repairable) > 6:
@@ -395,12 +499,14 @@ def attempt_gate_b_self_repair(
 
 
 def apply_data_validator_compat(mod: Any) -> None:
-    """Wrap ``data_validator.validate_report`` with snapshot change backfill, prior filter & surgical self-repair."""
+    """Wrap ``data_validator.validate_report`` with snapshot change backfill, structure guard, prior filter & surgical self-repair."""
     orig = getattr(mod, "validate_report", None)
     if not callable(orig) or getattr(orig, "_ia_prev_ctx_patched", False):
         return
 
+    @functools.wraps(orig)
     def _patched_validate_report(report_path: Any, anchors: Any, *args: Any, **kwargs: Any) -> Any:
+        check_structure_override = bool(kwargs.pop("check_structure", False))
         eff_anchors, added_chg = enrich_global_change_anchors(anchors if isinstance(anchors, dict) else None, report_path)
         if added_chg > 0:
             print(
@@ -410,11 +516,25 @@ def apply_data_validator_compat(mod: Any) -> None:
         use_anchors = eff_anchors if isinstance(anchors, dict) else anchors
         result = orig(report_path, use_anchors, *args, **kwargs)
         try:
-            if not isinstance(result, list) or not result:
+            if not isinstance(result, list):
                 return result
             with open(report_path, "r", encoding="utf-8") as fh:
                 text = fh.read()
-            filtered = filter_prior_context_false_positives(mod, text, use_anchors or {}, result)
+            filtered = filter_prior_context_false_positives(mod, text, use_anchors or {}, result) if result else []
+            bname = os.path.basename(str(report_path or ""))
+            is_real_candidate = (
+                not bool(kwargs.get("skip_forbidden"))
+                and bname.startswith("weekly_report_")
+                and bname.endswith("_CANDIDATE.md")
+                and "<!-- 生成:" in text[:240]
+            )
+            if check_structure_override or is_real_candidate:
+                struct_errs = check_report_structural_completeness(text)
+                if struct_errs:
+                    print("\n🧱 章节完整性与截断门禁(desktop-compat):", flush=True)
+                    for se in struct_errs:
+                        print(f"  {se}", flush=True)
+                    filtered = struct_errs + list(filtered)
             if filtered and isinstance(use_anchors, dict):
                 filtered = attempt_gate_b_self_repair(
                     mod,

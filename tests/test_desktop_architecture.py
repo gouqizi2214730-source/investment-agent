@@ -221,6 +221,8 @@ class WeeklyPipelineOrchestratorTests(unittest.TestCase):
         self.assertIn("data_assembler.py", by_script["data_validator.py"].deps)
         self.assertEqual(by_script["data_retention.py"].deps, ())
         self.assertGreaterEqual(by_script["china_market_collector.py"].timeout_sec, 900.0)
+        for s_180 in ("japan_rate_collector.py", "jp_market_collector.py", "ea_market_collector.py", "shiller_collector.py"):
+            self.assertEqual(by_script[s_180].timeout_sec, 180.0)
 
     def test_runner_reports_partial_failures_and_uses_900s_for_china_collector(self):
         from ia_desktop.core.process import ProcessResult
@@ -1464,7 +1466,7 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
                     log_fn=lambda _: None,
                 )
             self.assertEqual(r_loc, "LOCAL_OK")
-            self.assertEqual(local_efforts, ["low", "none"])
+            self.assertEqual(local_efforts, ["none", "none"])
 
             # 9b. Reactive reasoning-only exhausted stream (including trailing usage chunk) switches next call to 'none'
             seen_efforts: list[str] = []
@@ -1935,6 +1937,269 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
                 })
                 self.assertNotIn("MODEL_REASONING_EFFORT", os.environ)
                 self.assertNotIn("MODEL_REASONING_EFFORT", core_storage.parse_env_file(tmp_path / ".env"))
+
+    def test_32k_reasoning_length_continuation_gate_b_truncation_bundesbank_and_etf_fallback(self):
+        import inspect
+        import types
+        import urllib.error
+        import pandas as pd
+        from ia_desktop.core import validator_compat as vc
+        from ia_desktop.llm import context_guard as cg
+        from ia_desktop.llm import local_probe as lp
+        from ia_desktop.sources import bundesbank_compat as bbk
+        from ia_desktop.sources import cn_datacenter as cndc
+        from ia_desktop.sources import cn_extended as cnext
+        from ia_desktop.sources.pipeline import CollectorLogSanitizer
+
+        # 1. 32K local context window disables reasoning_effort='low' -> 'none' even when max_tokens=7208 (>5120),
+        #    AND seamlessly continues a finish_reason='length' truncated stream until Section 七 completes.
+        cg.reset_reasoning_guard_state()
+        weekly_msgs = [
+            {"role": "system", "content": "# 系统提示词：全球宏观与金融市场观察报告"},
+            {
+                "role": "user",
+                "content": (
+                    "请基于以下数据和分析框架，生成本周（20261221-20261227）的全球宏观与金融市场观察报告。\n"
+                    "## 本周市场数据\n- SPX: 7430.93\n- BUND_10Y: 3.24%\n"
+                    + ("- 锚点行: " + "y" * 160 + "\n") * 260
+                    + "## 输出要求\n### 一、本周全球宏观概览\n"
+                ),
+            },
+        ]
+        seen_32k: list[dict] = []
+        local_client = types.SimpleNamespace(_client=types.SimpleNamespace(base_url="http://127.0.0.1:1234/v1"))
+
+        def _fake_32k_create(_self, **kw):
+            seen_32k.append(kw)
+            if len(seen_32k) == 1:
+                return iter([
+                    {"choices": [{"delta": {"content": "### 一、本周全球宏观概览\nA股创业板指2"}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "length"}]},
+                ])
+            return iter([
+                {
+                    "choices": [{
+                        "delta": {
+                            "content": "189.33点。\n### 二、全球资产概览\n表\n### 三、本周重要变化\n变\n"
+                            "### 四、跨经济体/跨资产比较\n比\n### 五、研究性解释\n【事实】SPX 7430.93。\n"
+                            "### 六、后续观察\n观\n### 七、数据与来源说明\n数据缺口: 无。"
+                        }
+                    }]
+                },
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            ])
+
+        with mock.patch.object(lp, "probe_local_context_length", return_value=32768):
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("MODEL_REASONING_EFFORT", None)
+                s_32k = cg.run_openai_create_with_guard(
+                    _fake_32k_create,
+                    (local_client,),
+                    {"model": "qwen3.6-hermes", "messages": weekly_msgs, "max_tokens": 32000, "extra_body": {"reasoning_effort": "low"}, "stream": True},
+                    log_fn=lambda _: None,
+                )
+                stitched = lp.extract_completion_text(s_32k)
+        self.assertEqual(len(seen_32k), 2)
+        self.assertEqual(seen_32k[0]["max_tokens"], 7208)
+        self.assertEqual(seen_32k[0]["extra_body"]["reasoning_effort"], "none")
+        self.assertEqual(seen_32k[1]["extra_body"]["reasoning_effort"], "none")
+        self.assertIn("A股创业板指2189.33点。", stitched)
+        self.assertIn("### 七、数据与来源说明", stitched)
+
+        # 2. Gate B structural completeness & tail-truncation guard + quarantine of 993-char half-reports
+        trunc_md = (
+            "<!-- 生成: 2026-12-25 20:15:48 | qwen3.6-hermes | investment-agent -->\n\n"
+            "# 全球宏观与金融市场观察报告\n\n### 一、本周全球宏观概览（四经济体）\n\n"
+            "#### 1. 美国\nSPX 收于 7430.93，VIX 为 14.82。数据缺口: 无\n\n"
+            "#### 2. 中国\n上证指数报 3557.74 点，创业板指2"
+        )
+        t_errs = vc.check_report_structural_completeness(trunc_md)
+        self.assertGreaterEqual(len(t_errs), 2)
+        self.assertTrue(all(e.startswith("🚨") for e in t_errs))
+        self.assertTrue(any("报告结构严重残缺" in e for e in t_errs))
+        self.assertTrue(any("创业板指2" in e for e in t_errs))
+
+        full_md = (
+            "<!-- 生成: 2026-12-25 20:15:48 | qwen3.6-hermes | investment-agent -->\n\n"
+            "### 一、本周全球宏观概览（四经济体）\n" + ("美国、中国、欧元区、日本关键宏观变量平稳。数据缺口: 无。\n" * 16)
+            + "### 二、全球资产概览\n" + ("| SPX | 7430.93 | +1.20% | 风险偏好回暖 |\n" * 8)
+            + "### 三、本周重要变化\n" + ("数据已证实的变化：美债收益率小幅上行。\n" * 8)
+            + "### 四、跨经济体/跨资产比较\n" + ("中美10Y利差维持倒挂，观测日2026-12-24，研究假设。\n" * 8)
+            + "### 五、研究性解释\n" + ("【事实】SPX 7430.93。【推断】流动性平稳。【假设】尚待下月验证。\n" * 8)
+            + "### 六、后续观察\n" + ("继续跟踪 HY_OAS 4.00% 阈值（当前 3.55%）。\n" * 6)
+            + "### 七、数据与来源说明\n研究时点：2026-12-25 20:15。数据缺口: 无。\n"
+        )
+        self.assertEqual(vc.check_report_structural_completeness(full_md), [])
+        self.assertEqual(vc.check_report_structural_completeness("> 生成模式: data-only\n短文本"), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wdir = Path(tmp)
+            cand_p = wdir / "weekly_report_20261225_CANDIDATE.md"
+            cand_p.write_text(trunc_md, encoding="utf-8")
+            fake_dv = types.SimpleNamespace(
+                validate_report=lambda report_path, anchors, skip_forbidden=False: [],
+                REPORT_CHECKS=[],
+                INDICATOR_SPECS=[],
+            )
+            vc.apply_data_validator_compat(fake_dv)
+            self.assertIn("skip_forbidden", inspect.signature(fake_dv.validate_report).parameters)
+            with mock.patch("builtins.print"):
+                gate_warns = fake_dv.validate_report(str(cand_p), {})
+            self.assertTrue(any(w.startswith("🚨") and "报告结构严重残缺" in w for w in gate_warns))
+
+            # Quarantine isolates 993-char published fragment while keeping valid 7-section report untouched
+            bad_pub = wdir / "weekly_report_20261225.md"
+            bad_st = wdir / "report_status_20261225.json"
+            good_pub = wdir / "weekly_report_20261218.md"
+            bad_pub.write_text(trunc_md, encoding="utf-8")
+            bad_st.write_text('{"published": true, "final_quality": "PASS"}', encoding="utf-8")
+            good_pub.write_text(full_md, encoding="utf-8")
+            q_acts = vc.quarantine_truncated_formal_reports(wdir)
+            self.assertEqual(len(q_acts), 1)
+            self.assertFalse(bad_pub.exists())
+            self.assertFalse(bad_st.exists())
+            self.assertTrue((wdir / "weekly_report_20261225_UNVALIDATED.md").is_file())
+            self.assertTrue(good_pub.is_file())
+
+        # 3. Tencent SQT ETF fallback when EastMoney push2 returns 502 + SZSE margin circuit breaker
+        sqt_sample = (
+            'v_sh510300="1~沪深300ETF华泰柏瑞~510300~3.978~4.006~4.001~9410786~0~0~'
+            + "~".join(["0"] * 23)
+            + "~-0.70~0~0~0~0~374361~0~0~0~0~0~0~0~2710.88~"
+            + "~".join(["0"] * 26)
+            + '~68146687700~0";\n'
+        )
+        sqt_etf = cnext.parse_tencent_etf_quotes(sqt_sample)
+        self.assertIsNotNone(sqt_etf)
+        self.assertEqual(sqt_etf["source"], "tencent_sqt_etf")
+        self.assertEqual(sqt_etf["etfs"][0]["code"], "510300")
+        self.assertEqual(sqt_etf["etfs"][0]["market_cap_yi"], 2710.88)
+        self.assertEqual(sqt_etf["etfs"][0]["est_shares_yi"], 681.47)
+        self.assertEqual(sqt_etf["etfs"][0]["turnover_yi"], 37.44)
+        self.assertIsNone(sqt_etf["etfs"][0]["net_main_inflow_yi"])
+
+        sqt_breadth_sample = (
+            'v_s_sh000001="1~上证指数~000001~3557.74~-25.98~-0.72~386261986~55638630~~623336.80~ZS~";\n'
+            'v_s_sz399001="51~深证成指~399001~10310.05~-168.01~-1.60~516677661~67011091~~346980.26~ZS~";\n'
+            'v_bkqtRank_A_sh="Rank_A_sh~Rank_A_sh~374~38~1907~2319~95.9~-0.9~-0.9~4213126191~55630355";\n'
+            'v_bkqtRank_A_sz="Rank_A_sz~Rank_A_sz~339~24~2543~2906~49.7~-1.1~-2.2~516506799~67006838";\n'
+        )
+        snap_fb = cnext.collect_cn_extended_snapshot(
+            json_fetcher=lambda u: (_ for _ in ()).throw(RuntimeError("502 Bad Gateway")) if ("510300" in u or "000001" in u) else {},
+            text_fetcher=lambda u: sqt_breadth_sample if "bkqtRank" in u else (sqt_sample if "qt.gtimg.cn" in u else ""),
+            cached_omo_ops=[],
+        )
+        self.assertIsNotNone(snap_fb["etf_flows"])
+        self.assertEqual(snap_fb["etf_flows"]["source"], "tencent_sqt_etf")
+        self.assertIsNotNone(snap_fb["breadth"])
+        self.assertEqual(snap_fb["breadth"]["source"], "tencent_sqt_breadth")
+        self.assertEqual(snap_fb["breadth"]["total_advancers"], 713)
+        self.assertEqual(snap_fb["breadth"]["total_decliners"], 4450)
+
+        cndc.reset_cn_datacenter_state()
+        try:
+            sz_calls = 0
+
+            def _dead_szse(**_kw):
+                nonlocal sz_calls
+                sz_calls += 1
+                raise ConnectionResetError(10054, "reset")
+
+            lshj = {"result": {"data": [
+                {"DIM_DATE": "2026-12-23 00:00:00", "RZYE": 2.18e12, "RQYE": 2.8e10},
+                {"DIM_DATE": "2026-12-24 00:00:00", "RZYE": 2.19e12, "RQYE": 2.9e10},
+            ]}}
+            w_sse = cndc.wrap_margin_sse(
+                lambda **_kw: pd.DataFrame([
+                    {"信用交易日期": "20261223", "融资余额": 1.15e12, "融券余量金额": 1.4e10},
+                    {"信用交易日期": "20261224", "融资余额": 1.16e12, "融券余量金额": 1.5e10},
+                ]),
+                fetcher=lambda _u: lshj,
+            )
+            w_sz = cndc.wrap_margin_szse(_dead_szse, fetcher=lambda _u: lshj)
+            w_sse()
+            with mock.patch("builtins.print"):
+                w_sz(date="20261224")
+                w_sz(date="20261223")
+            self.assertEqual(sz_calls, 1)  # circuit breaker tripped on first failure!
+        finally:
+            cndc.reset_cn_datacenter_state()
+
+        # 4. Bundesbank SDMX 2.1 runtime bridge for retired api.bundesbank.de BBK01 endpoints
+        bbk.reset_bundesbank_compat_cache()
+        sdmx_wu3146 = (
+            "\ufeffDATAFLOW;TIME_PERIOD;OBS_VALUE;BBK_ID;BBK_UNIT;BBK_TITLE\n"
+            "BBK:BBSIS(1.0);2026-12-20;.;BBSIS.D.I.UMU.R0910;Prozent;"
+            "ungewogene Umlaufsrenditen / Börsennotierte Bundeswertpapiere / RLZ von über 9 bis 10 Jahren / Tageswerte\n"
+            "BBK:BBSIS(1.0);2026-12-22;3.22;BBSIS.D.I.UMU.R0910;Prozent;"
+            "ungewogene Umlaufsrenditen / Börsennotierte Bundeswertpapiere / RLZ von über 9 bis 10 Jahren / Tageswerte\n"
+            "BBK:BBSIS(1.0);2026-12-23;3.24;BBSIS.D.I.UMU.R0910;Prozent;"
+            "ungewogene Umlaufsrenditen / Börsennotierte Bundeswertpapiere / RLZ von über 9 bis 10 Jahren / Tageswerte\n"
+        )
+        sdmx_wu3141 = (
+            "DATAFLOW;TIME_PERIOD;OBS_VALUE;BBK_ID;BBK_UNIT;BBK_TITLE\n"
+            "BBK:BBSIS(1.0);2026-12-23;3.05;BBSIS.D.I.UMR.R0305;Prozent;"
+            "Umlaufsrenditen / Börsennotierte Bundeswertpapiere / RLZ von über 3 bis 5 Jahren / Tageswerte\n"
+        )
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        import ea_market_collector as eamc
+
+        r_csv = bbk.open_legacy_bundesbank_url(
+            "https://api.bundesbank.de/timeseries/rest/data/BBK01/WU3146?format=csv",
+            fetcher=lambda _u: sdmx_wu3146,
+        )
+        r_meta = bbk.open_legacy_bundesbank_url(
+            "https://api.bundesbank.de/timeseries/rest/data/BBK01/WU3146?format=json",
+            fetcher=lambda _u: sdmx_wu3146,
+        )
+        r_41_csv = bbk.open_legacy_bundesbank_url(
+            "https://api.bundesbank.de/timeseries/rest/data/BBK01/WU3141?format=csv",
+            fetcher=lambda _u: sdmx_wu3141,
+        )
+        r_41_meta = bbk.open_legacy_bundesbank_url(
+            "https://api.bundesbank.de/timeseries/rest/data/BBK01/WU3141?format=json",
+            fetcher=lambda _u: sdmx_wu3141,
+        )
+        rows_10y, alerts_10y = eamc.parse_sdmx_csv(r_csv.read())
+        self.assertEqual(alerts_10y, [])
+        self.assertEqual(rows_10y[-1], ("2026-12-23", 3.24))
+        self.assertTrue(eamc._bbk_meta_ok(r_meta.read().decode("utf-8"), 9, 10))
+        self.assertFalse(eamc._bbk_meta_ok(r_41_meta.read().decode("utf-8"), 1, 2))
+        ea_payload, ea_n = eamc.build_payload(
+            ecb_dfr_raw=b"TIME_PERIOD,OBS_VALUE\n2026-12-23,3.00\n",
+            ecb_mro_raw=b"TIME_PERIOD,OBS_VALUE\n2026-12-23,3.15\n",
+            ecb_hicp_raw=b"TIME_PERIOD,OBS_VALUE\n2026-11,2.2\n",
+            bbk10_raw=bbk.open_legacy_bundesbank_url(eamc.BBK_10Y_URL, fetcher=lambda _u: sdmx_wu3146).read(),
+            bbk2_raw=r_41_csv.read(),
+            bbk10_meta_raw=bbk.open_legacy_bundesbank_url("https://api.bundesbank.de/timeseries/rest/data/BBK01/WU3146?format=json", fetcher=lambda _u: sdmx_wu3146).read(),
+            bbk2_meta_raw=bbk.open_legacy_bundesbank_url("https://api.bundesbank.de/timeseries/rest/data/BBK01/WU3141?format=json", fetcher=lambda _u: sdmx_wu3141).read(),
+        )
+        self.assertEqual(ea_n, 4)
+        self.assertEqual(ea_payload["bund"]["BUND_10Y"]["value"], 3.24)
+        self.assertNotIn("BUND_2Y", ea_payload["bund"])
+        with self.assertRaises(urllib.error.HTTPError) as ctx503:
+            bbk.open_legacy_bundesbank_url(
+                eamc.BBK_10Y_URL,
+                fetcher=lambda _u: (_ for _ in ()).throw(TimeoutError("network down")),
+            )
+        self.assertEqual(ctx503.exception.code, 503)
+
+        # 5. CollectorLogSanitizer collapses 14 Tushare-unconfigured ❌ lines into 1 calm ℹ️ line
+        san = CollectorLogSanitizer(direct_route_ok=True)
+        raw_lines = [
+            "  ❌ 上证指数(000001.SH): Tushare未配置（跳过 index_daily，直转免费多源通道）",
+            "  ❌ 深证成指(399001.SZ): Tushare未配置（跳过 index_daily，直转免费多源通道）",
+            "  ❌ 融资融券(margin)@20261225: RuntimeError: Tushare未配置（跳过 margin，直转免费多源通道）",
+            " 33%|███▎      | 1/3 [00:03<00:07,  3.61s/it]",
+            "⚠️ 本地代理不在线,尝试直连(Yahoo可能429限流)",
+            "  ✅ 上证指数: 3557.74 (周-1.84%)",
+        ]
+        cleaned_lines = [x for x in (san.filter_line(ln) for ln in raw_lines) if x is not None]
+        self.assertEqual(len(cleaned_lines), 3)
+        self.assertIn("ℹ️ 未配置 Tushare", cleaned_lines[0])
+        self.assertIn("ℹ️ 当前使用直连线路", cleaned_lines[1])
+        self.assertIn("✅ 上证指数", cleaned_lines[2])
 
 
 class ArchitectureInvariantsTests(unittest.TestCase):

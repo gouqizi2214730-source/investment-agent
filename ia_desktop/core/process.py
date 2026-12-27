@@ -37,6 +37,11 @@ def build_script_command(script_rel: str, *args: str, root: Path | None = None) 
     cand = base / script_rel
     if not cand.exists():
         cand = Path(script_rel)
+    launcher_py = base / "launcher.py"
+    if launcher_py.is_file():
+        if Path(script_rel).name == "ia_cli.py":
+            return [sys.executable, str(launcher_py), "--mode", "cli", *args]
+        return [sys.executable, str(launcher_py), "--mode", "script", str(cand), *args]
     return [sys.executable, str(cand), *args]
 
 

@@ -395,6 +395,8 @@ class MacroPage(QWidget):
         ef = doc.get("etf_flows") or {}
         if ef and ef.get("total_net_main_inflow_yi") is not None:
             parts.append(f"💰 6大宽基ETF合计主力净流: {ef.get('total_net_main_inflow_yi'):+.2f} 亿元 (总规模 {ef.get('total_market_cap_yi')} 亿)")
+        elif ef and ef.get("total_market_cap_yi") is not None:
+            parts.append(f"💰 6大宽基ETF总规模: {ef.get('total_market_cap_yi')} 亿元 ({ef.get('count')}只)")
         omo = (doc.get("pboc_omo") or {}).get("latest") or {}
         if omo:
             amt_s = f", 投放{omo['amount_yi']}亿" if omo.get("amount_yi") is not None else ""
