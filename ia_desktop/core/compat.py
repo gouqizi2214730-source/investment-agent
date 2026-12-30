@@ -940,8 +940,30 @@ def _apply_data_validator_compat(mod: Any) -> None:
     apply_data_validator_compat(mod)
 
 
+def _apply_research_provenance_compat(rp_mod: Any) -> None:
+    orig_write_meta = getattr(rp_mod, "write_meta", None)
+    if not callable(orig_write_meta) or getattr(orig_write_meta, "_ia_dv_main_patched", False):
+        return
+
+    def _patched_write_meta(*args: Any, **kwargs: Any) -> Any:
+        res = orig_write_meta(*args, **kwargs)
+        main_mod = sys.modules.get("__main__")
+        if main_mod is not None and "data_validator" in str(getattr(main_mod, "__file__", "")):
+            try:
+                _apply_data_validator_compat(main_mod)
+            except Exception:
+                pass
+        return res
+
+    setattr(_patched_write_meta, "_ia_dv_main_patched", True)
+    try:
+        rp_mod.write_meta = _patched_write_meta
+    except Exception:
+        pass
+
+
 def patch_akshare_and_tushare_compat() -> None:
-    """Install lazy post-import hooks for ``akshare``, ``tushare``, ``openai``, and ``yfinance``."""
+    """Install lazy post-import hooks for ``akshare``, ``tushare``, ``openai``, ``yfinance``, and ``data_validator``."""
     hooks = {
         "akshare": apply_akshare_compat,
         "tushare": apply_tushare_compat,
@@ -949,6 +971,7 @@ def patch_akshare_and_tushare_compat() -> None:
         "openai.resources.chat.completions.completions": apply_openai_compat,
         "yfinance": apply_yfinance_compat,
         "data_validator": _apply_data_validator_compat,
+        "research_provenance": _apply_research_provenance_compat,
     }
     for mod_name, hook in hooks.items():
         if mod_name in sys.modules:

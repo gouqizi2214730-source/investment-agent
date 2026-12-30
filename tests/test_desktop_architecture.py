@@ -2201,6 +2201,108 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
         self.assertIn("ℹ️ 当前使用直连线路", cleaned_lines[1])
         self.assertIn("✅ 上证指数", cleaned_lines[2])
 
+    def test_gate_b_cross_economy_ust10y_and_ashare_turnover_scope_guards(self):
+        from ia_desktop.core import validator_compat as vc
+
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        import data_validator as dv
+
+        vc.reset_validator_compat_state()
+        vc.apply_data_validator_compat(dv)
+
+        anchors = {
+            "macro.data.UST_10Y.value": {"value": 5.02, "obs_date": "2026-12-28", "fact_id": "UST_10Y@2026-12-28"},
+            "macro.data.UST_10Y.prev": {"value": 4.98, "obs_date": "2026-12-24"},
+            "macro.data.TIPS_10Y.value": {"value": 2.86, "obs_date": "2026-12-28"},
+            "macro.data.TIPS_10Y.prev": {"value": 2.86, "obs_date": "2026-12-24"},
+            "china.turnover.total_amount_billion": {"value": 11346.11, "obs_date": "2026-12-28"},
+            "china.turnover.sh_amount_billion": {"value": 5205.28, "obs_date": "2026-12-28"},
+            "china.turnover.sz_amount_billion": {"value": 6140.83, "obs_date": "2026-12-28"},
+        }
+
+        cross_econ_report = (
+            "<!-- 生成: 2026-12-28 20:05:00 | qwen3.6-hermes | investment-agent -->\n\n"
+            "### 一、本周全球宏观概览（四经济体）\n"
+            "#### 1. 美国\n"
+            "10年期美债收益率报 **5.02%**（前值 4.98%，周 +0.04pp），10年期实际利率 **2.86%**。\n"
+            "#### 2. 中国\n"
+            "沪深两市成交额合计 **11,346.11** 亿（其中沪市成交额 **5,205.28** 亿，深市成交额 **6,140.83** 亿）。\n"
+            "#### 3. 欧元区\n"
+            "ECB 存款便利利率维持 3.00%，10Y国债收益率报 **2.77%**。\n"
+            "#### 4. 日本\n"
+            "BOJ 政策利率 0.50%，10Y国债收益率报 **2.25%**。\n\n"
+            + ("数据完整，无异常漂移。\n" * 30)
+            + "### 二、全球资产概览\n"
+            "| 指标 | 最新值 | 周变动 | 跨国利差备注 |\n"
+            "|---|---|---|---|\n"
+            "| 10年期美债收益率 | **5.02%** | +0.04% | 美日利差 2.77% / 美德利差 2.25% |\n\n"
+            "### 三、本周重要变化\n"
+            + ("数据已证实的变化：长端利率温和抬升。\n" * 10)
+            + "### 四、跨经济体/跨资产比较\n"
+            "| 指标 | 日本 | 欧元区 | 美国 |\n"
+            "|---|---|---|---|\n"
+            "| 10Y国债收益率 | **2.25%** | **2.77%** | **5.02%** |\n\n"
+            "10年期美债收益率报 **5.02%**，高于德国10Y国债收益率 **2.77%**、日本10Y国债收益率 **2.25%**；"
+            "10年期美债与10年期日债利差达 **2.77%**（美债 5.02% vs 日债 2.25%），中债10Y国债收益率为 **1.71%**。\n"
+            "### 五、研究性解释\n"
+            + ("【事实】10年期美债 5.02%。【推断】主权利差维持高位。【假设】待下月通胀验证。\n" * 8)
+            + "### 六、后续观察\n"
+            "- **A股流动性触发器**：全A成交额连续5日 > **1万亿**。\n"
+            "- **沪深两市**：成交额合计 **11,346.11** 亿。\n"
+            "### 七、数据与来源说明\n"
+            "研究时点：2026-12-28 20:05。数据缺口: 无。\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            ok_cand = tdir / "weekly_report_20261228_CANDIDATE.md"
+            ok_cand.write_text(cross_econ_report, encoding="utf-8")
+            with mock.patch("builtins.print"):
+                w_ok = dv.validate_report(str(ok_cand), anchors)
+            self.assertEqual(w_ok, [], f"Expected 0 Gate B warnings on valid 4-economy report, got: {w_ok}")
+
+            # True-positive check 1: Genuine wrong US 10Y yield (both spaced and zero-space) MUST still fail Gate B
+            bad_ust = tdir / "weekly_report_20261228_bad_ust.md"
+            bad_ust.write_text("#### 1. 美国\n10年期美债收益率4.50%，10Y收益率4.50%。\n", encoding="utf-8")
+            with mock.patch("builtins.print"):
+                w_bad_ust = dv.validate_report(str(bad_ust), anchors)
+            self.assertTrue(any("UST_10Y" in w and "4.5" in w for w in w_bad_ust), w_bad_ust)
+            self.assertTrue(any("10Y收益率" in w and "4.5" in w for w in w_bad_ust), w_bad_ust)
+
+            # True-positive check 2: Bare unlabeled A-share turnover on non-candidate report MUST warn
+            bare_non_cand = tdir / "weekly_report_20261228.md"
+            bare_non_cand.write_text(
+                "今日A股成交额合计 **11,346.11** 亿，底部观察指标为成交额连续5日 > **1万亿**。\n",
+                encoding="utf-8",
+            )
+            with mock.patch("builtins.print"):
+                w_bare = dv.validate_report(str(bare_non_cand), anchors)
+            self.assertEqual(len([w for w in w_bare if "A股口径" in w]), 2, w_bare)
+
+            # Deterministic 0ms candidate auto-repair fixes bare A-share turnover labels with 0 LLM calls
+            bare_cand = cross_econ_report.replace(
+                "沪深两市成交额合计 **11,346.11** 亿",
+                "A股成交额合计 **11,346.11** 亿",
+            ).replace(
+                "全A成交额连续5日 > **1万亿**",
+                "成交额连续5日 > **1万亿**",
+            ).replace(
+                "- **沪深两市**：成交额合计 **11,346.11** 亿。\n",
+                "",
+            )
+            cand_fix_p = tdir / "weekly_report_20261229_CANDIDATE.md"
+            cand_fix_p.write_text(bare_cand, encoding="utf-8")
+            with (
+                mock.patch("builtins.print"),
+                mock.patch.object(vc, "_default_repair_llm_call", side_effect=AssertionError("LLM must not be called")),
+            ):
+                w_repaired = dv.validate_report(str(cand_fix_p), anchors)
+            self.assertEqual(w_repaired, [], f"Deterministic repair should leave 0 warnings, got: {w_repaired}")
+            repaired_txt = cand_fix_p.read_text(encoding="utf-8")
+            self.assertIn("A股沪深两市成交额合计 **11,346.11** 亿", repaired_txt)
+            self.assertIn("全A成交额连续5日 > **1万亿**", repaired_txt)
+
 
 class ArchitectureInvariantsTests(unittest.TestCase):
     def test_all_desktop_modules_parse_cleanly_and_have_no_dynamic_globals_hack(self):

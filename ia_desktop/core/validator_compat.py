@@ -25,7 +25,7 @@ from typing import Any, Callable
 
 from ia_desktop.core.paths import engine_root_dir
 
-_STEP1_ERR_RE = re.compile(r"^(?:❌|🚨 疑似指标混淆) (?P<name>[^:\[\]]+?): 报告=(?P<val>-?[0-9]+(?:\.[0-9]+)?)")
+_STEP1_ERR_RE = re.compile(r"^(?:❌|🚨 (?:疑似指标混淆|严重错误)) (?P<name>[^:\[\]]+?): 报告=(?P<val>-?[0-9]+(?:\.[0-9]+)?)")
 _ANCHOR_KEY_IN_WARN_RE = re.compile(r"\(([A-Za-z0-9_.\u4e00-\u9fff=]+)\)")
 _QUOTED_SNIPPET_RE = re.compile(r'"([^"\n]{3,120})"')
 
@@ -411,6 +411,330 @@ def _default_repair_llm_call(system_prompt: str, user_prompt: str) -> str:
     return str(res.get("content") or "") if isinstance(res, dict) else str(res or "")
 
 
+A_SHARE_SCOPE_VALID_LABELS: list[str] = [
+    "全A", "全市场", "上证", "沪深", "两市", "沪深京", "主板",
+    "沪市", "深市", "深证", "深成指", "北证", "北交所", "创业板", "科创",
+    "中证", "港股", "恒生", "恒指", "南向", "北向", "港股通", "陆股通",
+    "ETF", "板块", "行业", "主力", "个股", "美股",
+]
+A_SHARE_SCOPE_PATTERNS: list[str] = [
+    r"([^\n。；;，,、]{0,24}(?:成交额|成交量|turnover)[^。\n|｜]{0,30}?(?:亿|billion))",
+]
+
+_BARE_YIELD_NEG_LB = (
+    r"(?<!日本)(?<!日债)(?<!德国)(?<!德债)(?<!欧债)(?<!欧元)(?<!中国)(?<!中债)(?<!国开)(?<!英国)(?<!英债)(?<!法债)(?<!意债)(?<!实际)(?<!中美)(?<!美日)(?<!美德)(?<!美欧)"
+    r"(?<!欧元区)(?<!JGB)(?<!CGB)(?<!ECB)(?<!BOJ)(?<!BEI)(?<!日本 )(?<!日债 )(?<!德国 )(?<!德债 )(?<!欧债 )(?<!中国 )(?<!中债 )(?<!英国 )(?<!英债 )(?<!实际 )"
+    r"(?<!Bund)(?<!Gilt)(?<!TIPS)(?<!欧元区 )(?<!JGB )(?<!CGB )(?<!ECB )(?<!BOJ )(?<!BEI )"
+    r"(?<!Bund )(?<!Gilt )(?<!TIPS )"
+)
+_STEP1_YIELD_BRIDGE = (
+    r"(?:(?!(?:利差|息差|点差|价差|差值|spread|日债|日本|德债|德国|欧债|欧元区|中债|中国|英债|英国|实际|盈亏平衡))"
+    r"[^0-9\n。；;、|｜]){0,24}?(?:[|｜][ \t*_`]{0,6})?"
+)
+_EXPLICIT_US_YIELD_RE = re.compile(r"UST|美债|美国", re.IGNORECASE)
+_NON_US_CLAUSE_PREFIX_RE = re.compile(
+    r"(?:日本|日债|JGB|BOJ|德国|德债|Bund|欧元区|欧债|欧元|ECB|中国|中债|CGB|国开|英国|英债|Gilt|法债|意债|"
+    r"实际|TIPS|盈亏平衡|BEI|中美|美日|美德|美欧|日美|德美|欧日|利差|息差|点差|价差)",
+    re.IGNORECASE,
+)
+_FOREIGN_ECONOMY_LINE_RE = re.compile(
+    r"日本|日债|JGB|BOJ|德国|德债|Bund|欧元区|欧债|ECB|中国|中债|CGB|人民银行|英国|英债|Gilt|港股|香港",
+    re.IGNORECASE,
+)
+_US_ECONOMY_LINE_RE = re.compile(r"美国|美债|UST|美联储|\bFed\b|\bUS\b", re.IGNORECASE)
+_HEADING_LINE_RE = re.compile(r"^\s*(?:(#{1,6})\s+|\*\*[0-9一二三四五六七八]+[.、）)]\s*)(.+?)(?:\*\*)?\s*$")
+_FOREIGN_HEADING_RE = re.compile(r"欧元区|欧债|德国|日本|中国|A股|港股|香港|英国")
+_MULTI_OR_US_HEADING_RE = re.compile(
+    r"美国|美债|全球|跨经济体|跨资产|四经济体|比较|对比|对照|利差|分化|概览|重要变化|研究性解释|后续观察|数据与来源"
+)
+_BASE_STOP2_TERMS = (
+    r"BEI|CPI|PCE|TIPS|CCC|OAS|UNRATE|UMCSENT|VIX|SPX|GOLD|WTI|"
+    r"JGB|BUND|Bund|CGB|Gilt|DXY|NDX|RUT|DAX|CAC|TLT|IEF|SHY|HYG|LQD|SOFR|DFF|WALCL|LPR|DR007|HICP|PMI|GDP|"
+    r"非农|失业率|消费者信心|密歇根|初请|零售|JOLTS|时薪|职位空缺|黄金|白银|原油|油价|标普|美元指数|日经|恒生|恒指|上证|"
+    r"深证|创业板|沪深|两融|南向|纳斯达克|道琼斯|"
+    r"日债|日本|德债|德国|欧债|欧元区|欧元|法债|意债|中债|中国|国开|英债|英国|盈亏平衡|通胀预期|[0-9]+Y"
+)
+
+
+def _is_non_us_bare_yield_match(prose: str, match_start: int, matched_alias: str) -> bool:
+    """Return True when a bare ``10Y/30Y`` match (without ``UST/美债/美国``) belongs to a non-US economy or spread."""
+    if _EXPLICIT_US_YIELD_RE.search(matched_alias or ""):
+        return False
+    line_start = prose.rfind("\n", 0, match_start) + 1
+    line_pre = prose[line_start:match_start]
+    clause_pre = re.split(r"[。；;、，,|｜]", line_pre)[-1]
+    if _NON_US_CLAUSE_PREFIX_RE.search(clause_pre):
+        return True
+    if _FOREIGN_ECONOMY_LINE_RE.search(line_pre) and not _US_ECONOMY_LINE_RE.search(line_pre):
+        return True
+    if not _US_ECONOMY_LINE_RE.search(line_pre):
+        preceding = prose[max(0, line_start - 1800) : line_start].splitlines()
+        for ln in reversed(preceding[-28:]):
+            hm = _HEADING_LINE_RE.match(ln)
+            if not hm:
+                continue
+            htext = hm.group(2).strip()
+            if _FOREIGN_HEADING_RE.search(htext) and not _MULTI_OR_US_HEADING_RE.search(htext):
+                return True
+            break
+    return False
+
+
+def _extract_us_cell_from_multi_econ_table(prose: str, match_start: int, match_end: int) -> str | None:
+    """For a generic ``| 10Y国债收益率 | ... |`` row in a multi-economy table, return only the US cell (or skip marker)."""
+    line_start = prose.rfind("\n", 0, match_start) + 1
+    line_end = prose.find("\n", match_end)
+    if line_end < 0:
+        line_end = len(prose)
+    row_line = prose[line_start:line_end]
+    if "|" not in row_line and "｜" not in row_line:
+        return None
+    if re.search(r"[0-9]", prose[line_start:match_start].replace("10", "").replace("30", "")):
+        return None
+    row_cells = [c.strip() for c in re.split(r"[|｜]", row_line.strip().strip("|｜"))]
+    if len(row_cells) < 3:
+        return None
+    preceding = prose[max(0, line_start - 1200) : line_start].splitlines()
+    header_cells: list[str] | None = None
+    for ln in reversed(preceding[-12:]):
+        s = ln.strip()
+        if "|" not in s and "｜" not in s:
+            if s:
+                break
+            continue
+        cells = [c.strip() for c in re.split(r"[|｜]", s.strip("|｜"))]
+        if all(not c or re.fullmatch(r"[:\-—\s]+", c) for c in cells):
+            continue
+        header_cells = cells
+    if not header_cells or len(header_cells) != len(row_cells):
+        return None
+    has_foreign_col = any(_FOREIGN_ECONOMY_LINE_RE.search(c) for c in header_cells)
+    if not has_foreign_col:
+        return None
+    for idx, hcol in enumerate(header_cells):
+        if idx > 0 and _US_ECONOMY_LINE_RE.search(hcol) and idx < len(row_cells):
+            return row_cells[idx]
+    return "__SKIP_NON_US_TABLE__"
+
+
+def _stop2_regex_for_spec(spec_id: str) -> re.Pattern[str]:
+    terms = [_BASE_STOP2_TERMS]
+    if spec_id not in ("HY_OAS", "CCC_OAS"):
+        terms.append(r"利差|息差|点差|价差|差值|spread")
+    if spec_id == "UST_10Y":
+        terms.append(r"实际利率|实际收益率|(?:[12357]|20|30)\s*年(?:期)?|10\s*年(?:期)?(?!美债|美国)")
+    elif spec_id == "UST_30Y":
+        terms.append(r"实际利率|实际收益率|抵押|按揭|房贷|mortgage|(?:[12357]|10|20)\s*年(?:期)?|30\s*年(?:期)?(?!美债|美国)")
+    elif spec_id == "TIPS_10Y":
+        terms = [
+            _BASE_STOP2_TERMS.replace("TIPS|", ""),
+            r"利差|息差|点差|价差|差值|spread|UST|名义利率|名义收益率|(?:[12357]|20|30)\s*年(?:期)?",
+        ]
+    elif spec_id == "TIPS_5Y":
+        terms = [
+            _BASE_STOP2_TERMS.replace("TIPS|", ""),
+            r"利差|息差|点差|价差|差值|spread|UST|名义利率|名义收益率|(?:[1237]|10|20|30)\s*年(?:期)?",
+        ]
+    return re.compile("|".join(terms))
+
+
+def _extract_indicator_values_compat(mod: Any, report_text: str, spec: dict[str, Any]) -> list[tuple[float, bool, bool]]:
+    """Cross-economy & table-boundary aware replacement for ``data_validator._indicator_report_values``."""
+    prose = re.sub(r"<!--.*?-->", "", report_text or "", flags=re.DOTALL)
+    spec_id = str(spec.get("id") or "")
+    prev_re = getattr(mod, "_PREV_CONTEXT_RE", None) or re.compile(
+        r"上周|前值|前期|上一?期|previous|prior|prev\b|较[^。；\n]{0,6}变动|变化|环比|同比|从"
+    )
+    spec_re = getattr(mod, "_SPEC_CONTEXT_RE", None) or re.compile(
+        r"[≥≤<>]|若|假设|回落|突破|跌破|升破|回升|升至|高于|低于|超过|不及|收复|回到|触及|上方|下方|以内|以上|以下|目标|阈值|触发|站上|站稳|关口|恐慌线|警戒线|警告线|关注区间|红线|支撑|阻力|维持|概率|距离|破[0-9]"
+    )
+    stop2_re = _stop2_regex_for_spec(spec_id)
+    hits: list[tuple[float, bool, bool]] = []
+
+    for m in re.finditer(spec["alias"], prose):
+        win: str | None = None
+        if spec_id in ("UST_10Y", "UST_30Y"):
+            if _is_non_us_bare_yield_match(prose, m.start(), m.group(0)):
+                continue
+            if not _EXPLICIT_US_YIELD_RE.search(m.group(0)):
+                tbl_cell = _extract_us_cell_from_multi_econ_table(prose, m.start(), m.end())
+                if tbl_cell == "__SKIP_NON_US_TABLE__":
+                    continue
+                if tbl_cell is not None:
+                    win = tbl_cell
+
+        if win is None:
+            win = prose[m.end() : m.end() + 40]
+            if "|" in win or "｜" in win:
+                parts = re.split(r"[|｜]", win)
+                if re.search(r"[0-9]", parts[0]):
+                    win = parts[0]
+                else:
+                    win = f"{parts[0]}|{parts[1]}"
+
+        stop = re.search(r"[。；;\n、]", win)
+        if stop:
+            win = win[: stop.start()]
+        stop2 = stop2_re.search(win)
+        if stop2:
+            win = win[: stop2.start()]
+
+        saw_level_num = False
+        for nm in re.finditer(r"[0-9]+\.[0-9]+", win):
+            v = float(nm.group())
+            if abs(v) >= 10000:
+                continue
+            local = win[max(0, nm.start() - 12) : nm.start()]
+            is_prev = bool(prev_re.search(local))
+            is_spec = bool(spec_re.search(local))
+            prev_ch = win[nm.start() - 1] if nm.start() > 0 else ""
+            before_sign = win[nm.start() - 2] if nm.start() > 1 else ""
+            after_unit = win[nm.end() : nm.end() + 4]
+            if prev_ch in ("+", "＋"):
+                is_prev = True
+            elif (
+                prev_ch in ("-", "−")
+                and not before_sign.isalnum()
+                and (bool(re.match(r"\s*(?:pp|bp)\b", after_unit, re.IGNORECASE)) or saw_level_num)
+            ):
+                is_prev = True
+            if not is_prev and not is_spec:
+                saw_level_num = True
+            hits.append((v, is_prev, is_spec))
+    return hits
+
+
+def _filter_non_us_step1_yield_false_positives(mod: Any, report_text: str, warnings: list[Any]) -> list[Any]:
+    """Drop Step 1 ``10Y收益率/30Y收益率`` errors when every mismatching hit came from a non-US subsection/line."""
+    if not warnings:
+        return warnings
+    checks = {
+        str(row[0]): row[1]
+        for row in (getattr(mod, "REPORT_CHECKS", None) or [])
+        if isinstance(row, (list, tuple)) and len(row) >= 6 and row[0] in ("10Y收益率", "30Y收益率")
+    }
+    if not checks:
+        return warnings
+    prose = re.sub(r"<!--.*?-->", "", report_text or "", flags=re.DOTALL)
+    kept: list[Any] = []
+    for w in warnings:
+        m = _STEP1_ERR_RE.match(str(w)) if isinstance(w, str) else None
+        name = m.group("name").strip() if m else ""
+        pat = checks.get(name)
+        if not m or not pat:
+            kept.append(w)
+            continue
+        try:
+            bad_val = float(m.group("val"))
+        except ValueError:
+            kept.append(w)
+            continue
+        has_us_hit = False
+        has_non_us_hit = False
+        for hm in re.finditer(pat, prose, re.IGNORECASE):
+            try:
+                hv = float((hm.group(1) or "").replace(",", ""))
+            except (ValueError, IndexError):
+                continue
+            if abs(hv - bad_val) > 1e-6:
+                continue
+            alias_head = re.match(r"(?:UST\s*(?:10|30)Y|(?:10|30)Y\s*(?:收益率|利率|国债))", hm.group(0), re.IGNORECASE)
+            alias_txt = alias_head.group(0) if alias_head else hm.group(0)[:10]
+            is_non_us = _is_non_us_bare_yield_match(prose, hm.start(), alias_txt)
+            if not is_non_us and not _EXPLICIT_US_YIELD_RE.search(alias_txt):
+                tbl_cell = _extract_us_cell_from_multi_econ_table(prose, hm.start(), hm.start() + len(alias_txt))
+                if tbl_cell == "__SKIP_NON_US_TABLE__":
+                    is_non_us = True
+                elif tbl_cell is not None:
+                    us_nums = [float(x) for x in re.findall(r"[0-9]+\.[0-9]+", tbl_cell)]
+                    if not any(abs(un - bad_val) <= 1e-6 for un in us_nums):
+                        is_non_us = True
+            if is_non_us:
+                has_non_us_hit = True
+            else:
+                has_us_hit = True
+        if has_non_us_hit and not has_us_hit:
+            print(f"  ⬜ {name}: 非美经济体小节/跨国表列裸{name[:3]}国债引用[{bad_val}%],非美债断言,撤销Step1误报 [desktop-compat]", flush=True)
+            continue
+        kept.append(w)
+    return kept
+
+
+def _deterministic_turnover_scope_repair(mod: Any, report_text: str, anchors: dict[str, Any]) -> tuple[str, int]:
+    """Deterministically insert authoritative scope labels (``沪深两市``/``沪市``/``深市``/``全A``) on bare turnover mentions."""
+    sanity = getattr(mod, "SANITY_CHECKS", None)
+    rule = sanity.get("A股口径") if isinstance(sanity, dict) else None
+    patterns = (rule or {}).get("patterns") or A_SHARE_SCOPE_PATTERNS
+    valid_labels = (rule or {}).get("valid_labels") or A_SHARE_SCOPE_VALID_LABELS
+
+    def _anchor_num(key: str) -> float | None:
+        inf = anchors.get(key) if isinstance(anchors, dict) else None
+        val = inf.get("value") if isinstance(inf, dict) else None
+        try:
+            fval = float(val)
+            return fval if math.isfinite(fval) and fval > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    tot_v = _anchor_num("china.turnover.total_amount_billion")
+    sh_v = _anchor_num("china.turnover.sh_amount_billion")
+    sz_v = _anchor_num("china.turnover.sz_amount_billion")
+    has_two_mkt = tot_v is not None and ((sz_v is not None and sz_v > 0) or (sh_v is not None and tot_v > sh_v * 1.05))
+
+    cur = report_text
+    applied = 0
+    for pat in patterns:
+        replacements: list[tuple[int, int, str]] = []
+        for m in re.finditer(pat, cur, re.IGNORECASE):
+            mention = m.group(1) if m.lastindex else m.group(0)
+            span_start = m.start(1) if m.lastindex else m.start(0)
+            span_end = m.end(1) if m.lastindex else m.end(0)
+            if any(lbl in mention for lbl in valid_labels):
+                continue
+            kw_m = re.search(r"(?:日均|日)?(?:成交额|成交量|turnover)", mention, re.IGNORECASE)
+            if not kw_m:
+                continue
+            clean_nums: list[float] = []
+            for nm in re.finditer(r"[0-9][0-9,]*(?:\.[0-9]+)?", mention):
+                try:
+                    clean_nums.append(float(nm.group(0).replace(",", "")))
+                except ValueError:
+                    continue
+            chosen_label = ""
+            if has_two_mkt and tot_v is not None and any(abs(n - tot_v) / tot_v <= 0.015 for n in clean_nums):
+                chosen_label = "沪深两市"
+            elif sh_v is not None and any(abs(n - sh_v) / sh_v <= 0.015 for n in clean_nums):
+                chosen_label = "沪市"
+            elif sz_v is not None and any(abs(n - sz_v) / sz_v <= 0.015 for n in clean_nums):
+                chosen_label = "深市"
+            elif re.search(r"连续\s*[0-9]+\s*(?:日|个交易日)|[<>＞＜≥≤]\s*[*_` ]*[12](?:\.[05])?\s*万亿", mention):
+                chosen_label = "全A"
+            elif "成交额合计" in mention and has_two_mkt:
+                chosen_label = "沪深两市"
+            if not chosen_label:
+                continue
+            patched_mention = mention[: kw_m.start()] + chosen_label + mention[kw_m.start() :]
+            replacements.append((span_start, span_end, patched_mention))
+        for s_idx, e_idx, rep_txt in reversed(replacements):
+            cur = cur[:s_idx] + rep_txt + cur[e_idx:]
+            applied += 1
+    return cur, applied
+
+
+def _echo_live_repair(msg: str, *, allow_real_stdout: bool) -> None:
+    print(msg, flush=True)
+    if allow_real_stdout:
+        import sys
+
+        real_out = getattr(sys, "__stdout__", None)
+        if real_out is not None and real_out is not sys.stdout:
+            try:
+                real_out.write(msg + "\n")
+                real_out.flush()
+            except Exception:
+                pass
+
+
 def attempt_gate_b_self_repair(
     mod: Any,
     orig_validate_fn: Callable[..., list],
@@ -422,7 +746,7 @@ def attempt_gate_b_self_repair(
     val_kwargs: dict[str, Any] | None = None,
     llm_call: Callable[[str, str], str] | None = None,
 ) -> list[Any]:
-    """Run 1-pass surgical repair on ``*_CANDIDATE.md`` when repairable Gate B errors/warnings exist."""
+    """Run deterministic + 1-pass surgical repair on ``*_CANDIDATE.md`` when repairable Gate B errors/warnings exist."""
     p_str = str(report_path or "")
     v_kw = val_kwargs or {}
     if (
@@ -443,9 +767,51 @@ def attempt_gate_b_self_repair(
     except Exception:
         return warnings
 
-    snippets, anchor_facts = _collect_repair_context(orig_text, anchors, repairable)
+    live_echo = llm_call is None
+    cur_text = orig_text
+    cur_warnings = list(warnings)
+    old_fails = sum(1 for w in cur_warnings if is_fail_level_warning(w))
+
+    # Fast 0ms deterministic scope-label repair when not running an injected mock llm_call test
+    if llm_call is None and any("A股口径" in w for w in repairable):
+        det_text, det_applied = _deterministic_turnover_scope_repair(mod, cur_text, anchors)
+        if det_applied > 0:
+            try:
+                Path(p_str).write_text(det_text, encoding="utf-8")
+                det_raw = orig_validate_fn(report_path, anchors, *val_args, **v_kw)
+                if isinstance(det_raw, list):
+                    det_filtered = _filter_non_us_step1_yield_false_positives(
+                        mod,
+                        det_text,
+                        filter_prior_context_false_positives(mod, det_text, anchors, det_raw),
+                    )
+                    det_fails = sum(1 for w in det_filtered if is_fail_level_warning(w))
+                    if det_fails <= old_fails and len(det_filtered) < len(cur_warnings):
+                        _echo_live_repair(
+                            f"  🔧 [gate-b-repair] 确定性口径锚点补全生效: 自动标注 {det_applied} 处 A股成交额口径，"
+                            f"总告警 {len(cur_warnings)}->{len(det_filtered)} [desktop-compat]",
+                            allow_real_stdout=live_echo,
+                        )
+                        cur_text = det_text
+                        cur_warnings = det_filtered
+                        old_fails = det_fails
+                    else:
+                        Path(p_str).write_text(cur_text, encoding="utf-8")
+                else:
+                    Path(p_str).write_text(cur_text, encoding="utf-8")
+            except Exception:
+                try:
+                    Path(p_str).write_text(cur_text, encoding="utf-8")
+                except Exception:
+                    pass
+
+    repairable = [str(w) for w in cur_warnings if _is_repairable_warning(w)]
+    if not repairable:
+        return cur_warnings
+
+    snippets, anchor_facts = _collect_repair_context(cur_text, anchors, repairable)
     if not snippets:
-        return warnings
+        return cur_warnings
 
     sys_p = (
         "你是宏观周报 Gate B 校验定点修补器。只做最小字面修正，严禁编造锚点之外的任何数字，"
@@ -461,48 +827,92 @@ def attempt_gate_b_self_repair(
         "2. 若 A股口径告警：在成交额前明确补上「沪深两市成交额合计…」或「沪市成交额…、深市成交额…」。\n"
         "3. 只输出纯 JSON 数组，不要解释。"
     )
+    if live_echo:
+        _echo_live_repair(
+            f"  🔧 [gate-b-repair] 检测到 {len(repairable)} 项局部可修补告警，正在执行 1 轮定点锚点修补...",
+            allow_real_stdout=True,
+        )
     try:
         reply = (llm_call or _default_repair_llm_call)(sys_p, usr_p)
     except Exception as exc:
         print(f"  ℹ️ [gate-b-repair] 定点修补调用跳过 ({type(exc).__name__})", flush=True)
-        return warnings
+        return cur_warnings
 
     patches = parse_surgical_patches(reply)
-    patched_text, applied = apply_surgical_patches(orig_text, patches)
+    patched_text, applied = apply_surgical_patches(cur_text, patches)
     if applied == 0:
-        return warnings
+        return cur_warnings
 
-    old_fails = sum(1 for w in warnings if is_fail_level_warning(w))
     try:
         Path(p_str).write_text(patched_text, encoding="utf-8")
         new_raw = orig_validate_fn(report_path, anchors, *val_args, **v_kw)
         if not isinstance(new_raw, list):
-            Path(p_str).write_text(orig_text, encoding="utf-8")
-            return warnings
-        new_filtered = filter_prior_context_false_positives(mod, patched_text, anchors, new_raw)
+            Path(p_str).write_text(cur_text, encoding="utf-8")
+            return cur_warnings
+        new_filtered = _filter_non_us_step1_yield_false_positives(
+            mod,
+            patched_text,
+            filter_prior_context_false_positives(mod, patched_text, anchors, new_raw),
+        )
         new_fails = sum(1 for w in new_filtered if is_fail_level_warning(w))
-        improved = (new_fails < old_fails) or (new_fails == 0 and len(new_filtered) < len(warnings))
+        improved = (new_fails < old_fails) or (new_fails <= old_fails and len(new_filtered) < len(cur_warnings))
         if improved:
-            print(
+            _echo_live_repair(
                 f"  🔧 [gate-b-repair] 局部定点自愈生效: 精确修补 {applied} 处，"
-                f"FAIL级错误 {old_fails}->{new_fails}，总告警 {len(warnings)}->{len(new_filtered)} [desktop-compat]",
-                flush=True,
+                f"FAIL级错误 {old_fails}->{new_fails}，总告警 {len(cur_warnings)}->{len(new_filtered)} [desktop-compat]",
+                allow_real_stdout=live_echo,
             )
             return new_filtered
-        Path(p_str).write_text(orig_text, encoding="utf-8")
+        Path(p_str).write_text(cur_text, encoding="utf-8")
     except Exception:
         try:
-            Path(p_str).write_text(orig_text, encoding="utf-8")
+            Path(p_str).write_text(cur_text, encoding="utf-8")
         except Exception:
             pass
-    return warnings
+    return cur_warnings
+
+
+def _patch_validator_rules_and_extractors(mod: Any) -> None:
+    """Patch ``SANITY_CHECKS['A股口径']``, ``REPORT_CHECKS`` bare 10Y/30Y lookbehinds, and ``_indicator_report_values``."""
+    sanity = getattr(mod, "SANITY_CHECKS", None)
+    if isinstance(sanity, dict) and isinstance(sanity.get("A股口径"), dict):
+        rule_copy = dict(sanity["A股口径"])
+        rule_copy["patterns"] = list(A_SHARE_SCOPE_PATTERNS)
+        existing_lbls = list(rule_copy.get("valid_labels") or [])
+        rule_copy["valid_labels"] = list(dict.fromkeys(existing_lbls + A_SHARE_SCOPE_VALID_LABELS))
+        sanity["A股口径"] = rule_copy
+
+    checks = getattr(mod, "REPORT_CHECKS", None)
+    if isinstance(checks, list):
+        patched_checks = []
+        for row in checks:
+            if isinstance(row, tuple) and len(row) >= 6 and row[0] in ("10Y收益率", "30Y收益率"):
+                tenor = "10" if row[0] == "10Y收益率" else "30"
+                new_pat = (
+                    rf"(?:UST\s*{tenor}Y|{_BARE_YIELD_NEG_LB}{tenor}Y\s*(?:收益率|利率|国债))"
+                    rf"{_STEP1_YIELD_BRIDGE}(?<![+＋\-−])([0-9]\.[0-9]{{2,3}})\s*%"
+                )
+                patched_checks.append((row[0], new_pat, *row[2:]))
+            else:
+                patched_checks.append(row)
+        mod.REPORT_CHECKS = patched_checks
+
+    orig_ind_fn = getattr(mod, "_indicator_report_values", None)
+    if callable(orig_ind_fn) and not getattr(orig_ind_fn, "_ia_cross_econ_patched", False):
+        @functools.wraps(orig_ind_fn)
+        def _wrapped_ind_vals(report_text: str, spec: dict[str, Any]) -> list[tuple[float, bool, bool]]:
+            return _extract_indicator_values_compat(mod, report_text, spec)
+
+        setattr(_wrapped_ind_vals, "_ia_cross_econ_patched", True)
+        mod._indicator_report_values = _wrapped_ind_vals
 
 
 def apply_data_validator_compat(mod: Any) -> None:
-    """Wrap ``data_validator.validate_report`` with snapshot change backfill, structure guard, prior filter & surgical self-repair."""
+    """Wrap ``data_validator.validate_report`` with snapshot change backfill, cross-economy yield guard, structure guard & surgical self-repair."""
     orig = getattr(mod, "validate_report", None)
     if not callable(orig) or getattr(orig, "_ia_prev_ctx_patched", False):
         return
+    _patch_validator_rules_and_extractors(mod)
 
     @functools.wraps(orig)
     def _patched_validate_report(report_path: Any, anchors: Any, *args: Any, **kwargs: Any) -> Any:
@@ -520,7 +930,15 @@ def apply_data_validator_compat(mod: Any) -> None:
                 return result
             with open(report_path, "r", encoding="utf-8") as fh:
                 text = fh.read()
-            filtered = filter_prior_context_false_positives(mod, text, use_anchors or {}, result) if result else []
+            filtered = (
+                _filter_non_us_step1_yield_false_positives(
+                    mod,
+                    text,
+                    filter_prior_context_false_positives(mod, text, use_anchors or {}, result),
+                )
+                if result
+                else []
+            )
             bname = os.path.basename(str(report_path or ""))
             is_real_candidate = (
                 not bool(kwargs.get("skip_forbidden"))
@@ -551,3 +969,4 @@ def apply_data_validator_compat(mod: Any) -> None:
 
     setattr(_patched_validate_report, "_ia_prev_ctx_patched", True)
     mod.validate_report = _patched_validate_report
+

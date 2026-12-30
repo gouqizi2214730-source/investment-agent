@@ -446,6 +446,13 @@ def run_weekly_pipeline(
     load_data_source_config()
     _prog(2, "正在预检网络线路与代理配置...")
     _log(f"🚀 启动 15 步周报研究管线 ({'并行加速模式' if mode == 'parallel' else '原生串行模式'}) | 引擎目录: {base}")
+    try:
+        from ia_desktop.core.validator_compat import quarantine_truncated_formal_reports
+
+        for q_msg in quarantine_truncated_formal_reports(weekly_output_dir(base)):
+            _log(f"🛠️ [report-hygiene] {q_msg}")
+    except Exception:
+        pass
     if not transport.route_for_host("fred.stlouisfed.org"):
         try:
             diag = transport.diagnose_network(timeout=12.0)
