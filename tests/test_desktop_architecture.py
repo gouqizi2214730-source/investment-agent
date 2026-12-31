@@ -2391,6 +2391,117 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
         self.assertIn("generate_report=None", macro_page_src)
         self.assertNotIn("generate_report=False", macro_page_src)
 
+    def test_gate_b_credit_subtiers_gold_etf_dxy_bleed_thresholds_and_wanyi_turnover_repair(self):
+        from ia_desktop.core import validator_compat as vc
+
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        import data_validator as dv
+
+        vc.reset_validator_compat_state()
+        vc.apply_data_validator_compat(dv)
+
+        anchors = {
+            "global_market.data.GOLD.close": {"value": 3572.0, "obs_date": "2026-12-31", "fact_id": "GOLD_F@2026-12-31"},
+            "global_market.data.GOLD.week_chg": {"value": -2.05, "obs_date": "2026-12-31"},
+            "global_market.data.DXY.close": {"value": 107.19, "obs_date": "2026-12-31"},
+            "macro.data.UST_10Y.value": {"value": 5.07, "obs_date": "2026-12-30", "fact_id": "UST_10Y@2026-12-30"},
+            "macro.data.UST_10Y.prev": {"value": 5.04, "obs_date": "2026-12-29"},
+            "macro.data.HY_OAS.value": {"value": 3.51, "obs_date": "2026-12-30", "fact_id": "HY_OAS@2026-12-30"},
+            "macro.data.HY_OAS.prev": {"value": 3.53, "obs_date": "2026-12-29"},
+            "china.turnover.total_amount_billion": {"value": 13093.82, "obs_date": "2026-12-31"},
+            "china.turnover.sh_amount_billion": {"value": 6041.22, "obs_date": "2026-12-31"},
+            "china.turnover.sz_amount_billion": {"value": 7052.60, "obs_date": "2026-12-31"},
+        }
+
+        report_20261231 = (
+            "<!-- 生成: 2026-12-31 15:59:00 | qwen3.6-hermes | investment-agent -->\n\n"
+            "### 一、本周全球宏观概览（四经济体）\n"
+            "#### 1. 美国\n"
+            "10年期美债收益率升至 **5.07%**（前值 5.04%）。信用端高收益债利差（HY OAS）报 **3.51%**"
+            "（其中 BB级 **2.04%**，B级 **3.91%**，IG **0.96%**），HY OAS 3.51%（BB: 2.04% / B: 3.91%）。\n"
+            "#### 2. 中国\n"
+            "A股放量反弹，成交额放大至1.3万亿，但成交量未达“极度活跃”标准（>2万亿）。\n"
+            "#### 3. 欧元区\nECB 维持政策利率不变。\n"
+            "#### 4. 日本\nBOJ 维持政策利率不变。\n\n"
+            + ("四经济体关键数据均经快照核验。\n" * 30)
+            + "### 二、全球资产概览\n"
+            "| 资产 | 收盘 | 周涨跌幅 | 关键信号 |\n"
+            "|---|---|---|---|\n"
+            "| COMEX黄金期货(主力连续) | 3,572.00 | -2.05% | 强美元压制黄金 |\n"
+            "| 美元指数 (DXY) | 107.19 | +1.06% | 偏强 |\n"
+            "| SPDR黄金ETF | 322.23 | -3.07% | 代理 |\n\n"
+            "### 三、本周重要变化\n"
+            "黄金本周回落 **-2.05%** 至 **3,572.00** 美元；黄金ETF（GLD）周跌 **-3.07%**；"
+            "黄金受美元走强（+1.06%）压制，黄金日内反弹 +1.06%。\n"
+            + ("宏观与市场边际变化清晰。\n" * 10)
+            + "### 四、跨经济体/跨资产比较\n"
+            + ("美日利差与强美元形成共振，观测日 2026-12-30，研究假设。\n" * 8)
+            + "### 五、研究性解释\n"
+            + ("【事实】10年期美债 5.07%。【推断】实际利率推升美元。【假设】待非农验证。\n" * 8)
+            + "### 六、后续观察\n"
+            "- **美债长端**：10年期美债收益率现报 **5.07%**，上方关注 **5.20%** 压力位；若 10年期美债收益率进一步上行至 **5.2%** 将压制估值。\n"
+            "- **贵金属防线**：关注黄金 **3,500.00** 美元/盎司整数关口，若黄金考验 **3,500** 美元支撑需跟踪实际利率。\n"
+            "### 七、数据与来源说明\n"
+            "研究时点：2026-12-31 15:59。数据缺口: 无。\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            cand_p = tdir / "weekly_report_20261231_CANDIDATE.md"
+            cand_p.write_text(report_20261231, encoding="utf-8")
+            with (
+                mock.patch("builtins.print"),
+                mock.patch.object(vc, "_default_repair_llm_call", side_effect=AssertionError("LLM must not be called")),
+            ):
+                w_out = dv.validate_report(str(cand_p), anchors)
+            self.assertEqual(w_out, [], f"Expected all 8 2026-12-31 false positives/turnover labels resolved, got: {w_out}")
+            fixed_md = cand_p.read_text(encoding="utf-8")
+            self.assertIn("沪深两市成交额放大至1.3万亿", fixed_md)
+            self.assertIn("但全A成交量未达“极度活跃”标准（>2万亿）", fixed_md)
+
+            # True-positive checks: genuine wrong GOLD close, GOLD week_chg, UST_10Y level, and HY_OAS level MUST fail
+            bad_p = tdir / "weekly_report_20261231_bad.md"
+            bad_p.write_text(
+                "黄金收于 **3,500.00** 美元/盎司，黄金本周下跌 **-3.07%**。"
+                "10年期美债收益率报 **5.20%**，HY OAS 报 **3.91%**。\n",
+                encoding="utf-8",
+            )
+            with mock.patch("builtins.print"):
+                w_bad = dv.validate_report(str(bad_p), anchors)
+            self.assertTrue(any("黄金价格" in w and "3500.0" in w for w in w_bad), w_bad)
+            self.assertTrue(any("黄金周涨跌" in w and "-3.07" in w for w in w_bad), w_bad)
+            self.assertTrue(any("UST_10Y" in w and "5.2" in w for w in w_bad), w_bad)
+            self.assertTrue(any("HY_OAS" in w and "3.91" in w for w in w_bad), w_bad)
+
+            # And _collect_repair_context + attempt_gate_b_self_repair repairs mixed Step 1 ("3,500.00") + Step 1.5 ("[UST_10Y] 5.20%")
+            snips, afacts = vc._collect_repair_context(dv, bad_p.read_text(encoding="utf-8"), anchors, w_bad)
+            self.assertTrue(any("3,500.00" in s for s in snips), snips)
+            self.assertTrue(any("macro.data.UST_10Y.value" in a for a in afacts), afacts)
+
+            cand_repair_p = tdir / "weekly_report_20261230_CANDIDATE.md"
+            cand_repair_p.write_text(
+                report_20261231.replace(
+                    "黄金本周回落 **-2.05%** 至 **3,572.00** 美元",
+                    "黄金本周回落 **-2.05%** 至 **3,500.00** 美元",
+                ).replace(
+                    "10年期美债收益率升至 **5.07%**（前值 5.04%）",
+                    "10年期美债收益率报 **5.20%**（前值 5.04%）",
+                ),
+                encoding="utf-8",
+            )
+            fake_json_patch = (
+                '[{"find": "至 **3,500.00** 美元", "replace": "至 **3,572.00** 美元"},'
+                ' {"find": "10年期美债收益率报 **5.20%**", "replace": "10年期美债收益率报 **5.07%**"}]'
+            )
+            with (
+                mock.patch("builtins.print"),
+                mock.patch.object(vc, "_default_repair_llm_call", return_value=fake_json_patch) as m_llm,
+            ):
+                w_after_repair = dv.validate_report(str(cand_repair_p), anchors)
+            self.assertEqual(m_llm.call_count, 1)
+            self.assertEqual(w_after_repair, [], w_after_repair)
+
 
 class ArchitectureInvariantsTests(unittest.TestCase):
     def test_all_desktop_modules_parse_cleanly_and_have_no_dynamic_globals_hack(self):
