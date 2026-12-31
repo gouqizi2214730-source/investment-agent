@@ -258,7 +258,123 @@ class LlmProviderAuditTests(unittest.TestCase):
             out = llm_providers.stream_chat_completion("hi", config=cfg, on_chunk=emitted.append)
         cc_mock.assert_not_called()
         self.assertEqual(out, "Step 1: Done.")
-        self.assertEqual("".join(emitted), "Step 1: Done.")
+        self.assertTrue("".join(emitted).endswith("Step 1: Done."))
+        self.assertIn("思考过程", "".join(emitted))
+
+    def _local_cfg(self) -> dict:
+        return {
+            "provider": "custom",
+            "base_url": "http://127.0.0.1:1234/v1",
+            "api_key": "local",
+            "model": "qwen3",
+            "api_style": "openai",
+            "is_local": True,
+            "complete": True,
+            "missing": [],
+        }
+
+    def test_stream_sse_without_charset_decodes_utf8_chinese(self):
+        import requests as _rq
+        from contextlib import contextmanager
+
+        body = (
+            'data: {"choices":[{"delta":{"content":"## 核心结论"}}]}\n\n'
+            'data: {"choices":[{"delta":{"content":"：美元走强"}}]}\n\n'
+            "data: [DONE]\n\n"
+        ).encode("utf-8")
+
+        def make_resp():
+            r = _rq.models.Response()
+            r.status_code = 200
+            r.headers["content-type"] = "text/event-stream"
+            import io
+            r.raw = io.BytesIO(body)
+            return r
+
+        @contextmanager
+        def fake_stream(*args, **kwargs):
+            yield make_resp()
+
+        emitted: list[str] = []
+        with mock.patch.object(llm_providers, "_http_stream", side_effect=fake_stream):
+            out = llm_providers.stream_chat_completion("hi", config=self._local_cfg(), on_chunk=emitted.append)
+        self.assertEqual(out, "## 核心结论：美元走强")
+        from ia_desktop.llm.client import repair_utf8_mojibake
+
+        mojibake = "核心结论".encode("utf-8").decode("latin-1")
+        self.assertEqual(repair_utf8_mojibake(mojibake), "核心结论")
+        self.assertEqual(repair_utf8_mojibake("Café 普通文本"), "Café 普通文本")
+
+    def test_stream_strips_think_tags_and_retries_without_thinking_on_length(self):
+        from contextlib import contextmanager
+
+        payloads: list[dict] = []
+
+        class Resp:
+            status_code = 200
+            headers = {"content-type": "text/event-stream; charset=utf-8"}
+
+            def __init__(self, lines):
+                self._lines = lines
+
+            def iter_lines(self, decode_unicode=True):
+                yield from self._lines
+
+            def close(self):
+                pass
+
+        first = [
+            'data: {"choices":[{"delta":{"content":"<think>Here\'s a thinking process"}}]}',
+            'data: {"choices":[{"delta":{"content":"..."},"finish_reason":"length"}]}',
+            "data: [DONE]",
+        ]
+        second = [
+            'data: {"choices":[{"delta":{"content":"<think></think>\\n\\n## 核心结论"}}]}',
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
+            "data: [DONE]",
+        ]
+
+        @contextmanager
+        def fake_stream(*args, **kwargs):
+            payloads.append(dict(kwargs.get("json_body") or {}))
+            yield Resp(first if len(payloads) == 1 else second)
+
+        emitted: list[str] = []
+        cfg = dict(self._local_cfg(), reasoning_effort="medium")
+        with mock.patch.object(llm_providers, "_http_stream", side_effect=fake_stream):
+            out = llm_providers.stream_chat_completion("hi", config=cfg, on_chunk=emitted.append)
+        self.assertEqual(out, "## 核心结论")
+        self.assertEqual(len(payloads), 2)
+        self.assertEqual(payloads[1].get("reasoning_effort"), "none")
+        self.assertEqual(payloads[1].get("chat_template_kwargs"), {"enable_thinking": False})
+        self.assertNotIn("thinking process", "".join(emitted))
+
+    def test_stream_prefer_no_thinking_for_local_auto_effort(self):
+        from contextlib import contextmanager
+
+        payloads: list[dict] = []
+
+        class Resp:
+            status_code = 200
+            headers = {"content-type": "text/event-stream"}
+
+            def iter_lines(self, decode_unicode=True):
+                yield 'data: {"choices":[{"delta":{"content":"OK"}}]}'
+                yield "data: [DONE]"
+
+            def close(self):
+                pass
+
+        @contextmanager
+        def fake_stream(*args, **kwargs):
+            payloads.append(dict(kwargs.get("json_body") or {}))
+            yield Resp()
+
+        with mock.patch.object(llm_providers, "_http_stream", side_effect=fake_stream):
+            out = llm_providers.stream_chat_completion("hi", config=self._local_cfg(), prefer_no_thinking=True)
+        self.assertEqual(out, "OK")
+        self.assertEqual(payloads[0].get("reasoning_effort"), "none")
+        self.assertEqual(payloads[0].get("chat_template_kwargs"), {"enable_thinking": False})
 
 
 class DataSourcesConfigAndEndpointsTests(unittest.TestCase):

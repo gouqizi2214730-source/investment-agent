@@ -292,11 +292,41 @@ def test_connection(config: dict[str, Any] | None = None) -> dict[str, Any]:
         return {"ok": False, "provider": cfg.get("provider"), "error": err_msg}
 
 
+_MOJIBAKE_HINT_RE = re.compile(r"[\u00c2-\u00ef][\u0080-\u00bf]")
+
+
+def repair_utf8_mojibake(text: str) -> str:
+    """Undo UTF-8 bytes mis-decoded as Latin-1/CP1252 (e.g. ``æ ¸å¿ç»è®º`` -> ``核心结论``)."""
+    if not text or not _MOJIBAKE_HINT_RE.search(text):
+        return text
+    for enc in ("latin-1", "cp1252"):
+        try:
+            fixed = text.encode(enc).decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            continue
+        if fixed != text:
+            return fixed
+    return text
+
+
+def _force_utf8_encoding(resp: Any) -> None:
+    """requests defaults ``text/*`` without charset to ISO-8859-1; SSE/JSON from LLM servers is always UTF-8."""
+    try:
+        ctype = str((getattr(resp, "headers", None) or {}).get("content-type") or "").lower()
+        if "charset=" not in ctype:
+            resp.encoding = "utf-8"
+    except Exception:
+        pass
+
+
 def _iter_sse_json(resp: requests.Response) -> Iterator[dict[str, Any]]:
+    _force_utf8_encoding(resp)
     for raw_line in resp.iter_lines(decode_unicode=True):
         if not raw_line:
             continue
-        line = raw_line.strip()
+        if isinstance(raw_line, bytes):
+            raw_line = raw_line.decode("utf-8", errors="replace")
+        line = repair_utf8_mojibake(raw_line.strip())
         if not line.startswith("data:"):
             continue
         data_str = line[5:].strip()
@@ -318,6 +348,7 @@ def stream_chat_completion(
     temperature: float = 0.2,
     max_tokens: int = 1024,
     timeout: int = 90,
+    prefer_no_thinking: bool = False,
 ) -> str:
     """Stream SSE chunks via ``on_chunk``; never duplicates already-emitted text on mid-stream disconnect."""
     cfg = ensure_resolved(config)
@@ -357,11 +388,50 @@ def stream_chat_completion(
         if on_chunk:
             on_chunk(piece)
 
+    in_think = False
+
+    def _route_content(piece: str) -> None:
+        """Divert inline ``<think>...</think>`` blocks (Qwen3/DeepSeek/Hermes templates) to ``reasoning``."""
+        nonlocal in_think
+        rest = piece
+        while rest:
+            if in_think:
+                end = rest.find("</think>")
+                if end < 0:
+                    reasoning.append(rest)
+                    return
+                reasoning.append(rest[:end])
+                rest = rest[end + len("</think>"):]
+                in_think = False
+                if not chunks:
+                    rest = rest.lstrip()
+                continue
+            start = rest.find("<think>")
+            if start < 0:
+                if chunks or rest.strip():
+                    _emit(rest)
+                return
+            before = rest[:start]
+            if chunks or before.strip():
+                _emit(before)
+            rest = rest[start + len("<think>"):]
+            in_think = True
+
+    is_local = bool(cfg.get("is_local"))
+    disable_thinking_kwargs = False
+    if prefer_no_thinking and is_local and not cur_effort and api_style != "anthropic":
+        cur_effort = "none"
+        disable_thinking_kwargs = True
+    thinking_retry_done = False
+    finish_reason = ""
+
     stream_err: Exception | None = None
     while True:
         stream_err = None
         if not chunks:
             reasoning.clear()
+            in_think = False
+            finish_reason = ""
         try:
             if api_style == "anthropic":
                 url = base_url if base_url.endswith("/messages") else f"{base_url}/v1/messages"
@@ -396,6 +466,8 @@ def stream_chat_completion(
                 }
                 if cur_effort:
                     stream_payload["reasoning_effort"] = cur_effort
+                if disable_thinking_kwargs:
+                    stream_payload["chat_template_kwargs"] = {"enable_thinking": False}
                 with _http_stream(
                     "POST",
                     url,
@@ -427,9 +499,26 @@ def stream_chat_completion(
                             if choices and isinstance(choices[0], dict):
                                 delta_obj = choices[0].get("delta") or {}
                                 if delta_obj.get("content"):
-                                    _emit(delta_obj["content"])
-                                elif delta_obj.get("reasoning_content"):
-                                    reasoning.append(delta_obj["reasoning_content"])
+                                    _route_content(str(delta_obj["content"]))
+                                elif delta_obj.get("reasoning_content") or delta_obj.get("reasoning"):
+                                    reasoning.append(str(delta_obj.get("reasoning_content") or delta_obj.get("reasoning")))
+                                if choices[0].get("finish_reason"):
+                                    finish_reason = str(choices[0]["finish_reason"]).lower()
+                if (
+                    not chunks
+                    and reasoning
+                    and finish_reason == "length"
+                    and not thinking_retry_done
+                ):
+                    # Thinking chain exhausted the output budget before any answer text: retry once with thinking off
+                    thinking_retry_done = True
+                    cur_effort = "none"
+                    disable_thinking_kwargs = True
+                    pending_note = (
+                        f"> ℹ️ 模型思考过程耗尽输出预算（{cur_max} tokens）尚未输出正文，"
+                        "已自动关闭思考模式重新生成…\n\n"
+                    )
+                    continue
             break
         except UnrecoverableContextError:
             raise
@@ -449,7 +538,11 @@ def stream_chat_completion(
                 if out_cap is not None and out_cap < cur_max:
                     cur_max = out_cap
                     continue
-                if cur_effort and "reasoning_effort" in detect_unsupported_params(err_text, status, allow_ok_status=True):
+                bad_params = detect_unsupported_params(err_text, status, allow_ok_status=True)
+                if disable_thinking_kwargs and "chat_template_kwargs" in bad_params:
+                    disable_thinking_kwargs = False
+                    continue
+                if cur_effort and "reasoning_effort" in bad_params:
                     tried_efforts.add(cur_effort.lower())
                     cur_effort = next_reasoning_effort_fallback(cur_effort, err_text, tried_efforts) or ""
                     if cur_effort:
@@ -463,8 +556,13 @@ def stream_chat_completion(
             _emit(f"\n\n[流式输出中断: {stream_err}]")
         return "".join(chunks)
     if reasoning and stream_err is None:
-        text = "".join(reasoning)
-        _emit(text)
+        text = "".join(reasoning).strip()
+        if on_chunk:
+            _emit_note_once()
+            on_chunk("> ⚠️ 模型未输出正文，以下为其思考过程（可在模型设置中关闭思考或调大输出上限）：\n\n")
+        chunks.append(text)
+        if on_chunk:
+            on_chunk(text)
         return text
 
     res = chat_completion(cur_messages, config=cfg, temperature=temperature, max_tokens=cur_max, timeout=timeout)

@@ -702,7 +702,10 @@ class AnalysisPage(QWidget):
             if (base_text or cb_summary)
             else "请结合最新全球五大央行 (HKMA/BOJ/Fed/ECB/BIS) 宏观与大类资产数据生成一份结构化投研深度解读报告。"
         )
-        sys_prompt = "你是专业的全球宏观与多资产配置投研分析师，请使用结构化中文 Markdown 输出深度解读与配置建议。"
+        sys_prompt = (
+            "你是专业的全球宏观与多资产配置投研分析师，请使用结构化中文 Markdown 输出深度解读与配置建议。"
+            "必须全程使用简体中文，直接输出最终报告正文，不要输出英文思考过程、草稿或“Thinking process”。"
+        )
 
         def _job() -> str:
             if llm_providers and hasattr(llm_providers, "stream_chat_completion"):
@@ -723,7 +726,9 @@ class AnalysisPage(QWidget):
                         system_prompt=sys_prompt,
                         config=cfg,
                         on_chunk=lambda c: self.ctx.signals.chunk_signal.emit(str(c)),
+                        max_tokens=6144,
                         timeout=300,
+                        prefer_no_thinking=True,
                     )
                     or ""
                 )
