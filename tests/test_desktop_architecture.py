@@ -2303,6 +2303,94 @@ class RuntimeCompatAndBridgeTests(unittest.TestCase):
             self.assertIn("A股沪深两市成交额合计 **11,346.11** 亿", repaired_txt)
             self.assertIn("全A成交额连续5日 > **1万亿**", repaired_txt)
 
+    def test_zq_futures_5d_compat_ecb_hicp_4d0_pboc_sf_flow_and_macro_page_auto_report(self):
+        import types
+        import pandas as pd
+        from ia_desktop.core import compat as core_compat
+        from ia_desktop.sources import cn_macro, endpoints
+
+        # 1. apply_yfinance_compat promotes ZQ=F / ZQ*.CBT period='5d' directly to '1mo' + tail(5) (0 failed 5d calls)
+        seen_periods: list[tuple[str, str]] = []
+
+        class _FakeTicker:
+            def __init__(self, ticker: str) -> None:
+                self.ticker = ticker
+
+            def history(self, *args, **kwargs):
+                p = kwargs.get("period") if "period" in kwargs else (args[0] if args else "")
+                seen_periods.append((self.ticker, str(p)))
+                if p == "5d":
+                    return pd.DataFrame()
+                dates = pd.date_range("2026-12-20", periods=8, freq="D")
+                closes = [95.60, 95.61, 95.62, 95.63, 95.64, 95.65, 95.65, float("nan")]
+                return pd.DataFrame({"Close": closes}, index=dates)
+
+        fake_yf = types.SimpleNamespace(Ticker=_FakeTicker)
+        core_compat.apply_yfinance_compat(fake_yf)
+        with mock.patch("builtins.print"):
+            df_zq = fake_yf.Ticker("ZQ=F").history(period="5d")
+            df_cbt = fake_yf.Ticker("ZQF27.CBT").history(period="5d")
+        self.assertEqual(seen_periods, [("ZQ=F", "1mo"), ("ZQF27.CBT", "1mo")])
+        self.assertEqual(len(df_zq), 5)
+        self.assertAlmostEqual(float(df_zq["Close"].iloc[-1]), 95.65)
+        self.assertEqual(len(df_cbt), 5)
+
+        # 2. Retired ECB ICP/M.U2.N.000000.4.ANR rewrites to active HICP/M.U2.N.000000.4D0.ANR (even with stale saved cfg)
+        old_ecb = "https://data-api.ecb.europa.eu/service/data/ICP/M.U2.N.000000.4.ANR?format=csvdata"
+        new_ecb = "https://data-api.ecb.europa.eu/service/data/HICP/M.U2.N.000000.4D0.ANR?format=csvdata"
+        self.assertEqual(endpoints.rewrite_endpoint_url(old_ecb, cfg={}), new_ecb)
+        self.assertEqual(endpoints.rewrite_endpoint_url(old_ecb, cfg={"EP_ECB_HICP_URL": old_ecb}), new_ecb)
+        self.assertEqual(
+            endpoints.rewrite_endpoint_url(old_ecb, cfg={"EP_ECB_HICP_URL": "https://mirror.example/hicp.csv"}),
+            "https://mirror.example/hicp.csv",
+        )
+
+        # 3. Official PBOC Social Financing Flow HTML parser extracts Flow (亿元) and strictly rejects Stock (存量)
+        cn_macro.reset_cn_macro_state()
+        idx_html = (
+            '<a href="/diaochatongjisi/116219/116319/5570903/index.html">2025年统计数据</a>'
+            '<a href="/diaochatongjisi/116219/116319/2026ntjsj/index.html">2026年统计数据</a>'
+        )
+        ann_html = '<a href="/diaochatongjisi/116219/116319/2026ntjsj/shrzgm/index.html">社会融资规模</a>'
+        sub_html = (
+            '<tr><td>社会融资规模增量统计表 Aggregate Financing to the Real Economy (Flow)</td>'
+            '<td><a href="/diaochatongjisi/attachDir/2026/12/flow.htm">htm</a></td></tr>'
+            '<tr><td>社会融资规模存量统计表 Aggregate Financing to the Real Economy (Stock)</td>'
+            '<td><a href="/diaochatongjisi/attachDir/2026/12/stock.htm">htm</a></td></tr>'
+        )
+        flow_htm = (
+            "<table><tr><td>社会融资规模增量统计表</td></tr>"
+            "<tr><td>单位：亿元人民币</td></tr>"
+            "<tr><td>2026.10</td><td>11487</td><td>-5846</td></tr>"
+            "<tr><td>2026.11</td><td>15998</td><td>713</td></tr>"
+            "<tr><td>2026.12</td><td>&nbsp;</td></tr></table>"
+        )
+        stock_htm = (
+            "<table><tr><td>社会融资规模存量统计表</td></tr>"
+            "<tr><td>单位：万亿元人民币</td></tr>"
+            "<tr><td>2026.11</td><td>470.67</td></tr></table>"
+        )
+        self.assertEqual(cn_macro.parse_pboc_shrzgm_htm_table(stock_htm), [])
+        pages = {
+            cn_macro.DEFAULT_PBOC_STAT_INDEX: idx_html,
+            "http://www.pbc.gov.cn/diaochatongjisi/116219/116319/2026ntjsj/index.html": ann_html,
+            "http://www.pbc.gov.cn/diaochatongjisi/116219/116319/2026ntjsj/shrzgm/index.html": sub_html,
+            "http://www.pbc.gov.cn/diaochatongjisi/attachDir/2026/12/flow.htm": flow_htm,
+        }
+        sf_rows = cn_macro.fetch_pboc_shrzgm_rows(text_fetcher=lambda u: pages[u])
+        self.assertEqual(
+            sf_rows,
+            [
+                {"date": "202610", "tiosfs": 11487.0, "rmblaon": -5846.0},
+                {"date": "202611", "tiosfs": 15998.0, "rmblaon": 713.0},
+            ],
+        )
+
+        # 4. MacroPage primary pipeline button honors AnalysisPage auto-report checkbox (generate_report=None)
+        macro_page_src = (ROOT / "ia_desktop/ui/pages/macro_page.py").read_text(encoding="utf-8")
+        self.assertIn("generate_report=None", macro_page_src)
+        self.assertNotIn("generate_report=False", macro_page_src)
+
 
 class ArchitectureInvariantsTests(unittest.TestCase):
     def test_all_desktop_modules_parse_cleanly_and_have_no_dynamic_globals_hack(self):

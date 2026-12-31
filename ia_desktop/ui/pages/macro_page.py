@@ -47,9 +47,9 @@ class MacroPage(QWidget):
         hdr = QHBoxLayout()
         title = QLabel("🌍 全球宏观全景")
         title.setStyleSheet("font-size: 18px; font-weight: bold; color: #F8FAFC;")
-        btn_pipe = QPushButton("🚀 运行 15 步采集管线")
+        btn_pipe = QPushButton("🚀 运行 15 步管线")
         btn_pipe.setObjectName("SuccessBtn")
-        btn_pipe.clicked.connect(lambda: self.ctx.start_weekly_pipeline(mode="parallel", generate_report=False))
+        btn_pipe.clicked.connect(lambda: self.ctx.start_weekly_pipeline(mode="parallel", generate_report=None))
         btn_resume = QPushButton("⚡ 补跑缺失步+周报")
         btn_resume.clicked.connect(
             lambda: self.ctx.start_weekly_pipeline(mode="parallel", generate_report=True, skip_fresh_today=True)

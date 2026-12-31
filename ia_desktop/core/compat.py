@@ -897,7 +897,7 @@ def _is_missing_price(val: Any) -> bool:
 
 
 def apply_yfinance_compat(yf_mod: Any) -> None:
-    """Strip trailing ``Close=NaN`` placeholder bars returned by Yahoo Finance (never fabricates prices)."""
+    """Fix Yahoo Finance ``period='5d'`` empty futures bug (``ZQ=F``/``.CBT``) and strip trailing ``Close=NaN`` bars."""
     if yf_mod is None:
         return
     ticker_cls = getattr(yf_mod, "Ticker", None)
@@ -905,8 +905,33 @@ def apply_yfinance_compat(yf_mod: Any) -> None:
     if not callable(orig_history) or getattr(orig_history, "_ia_yf_patched", False):
         return
 
+    def _with_1mo_period(call_args: tuple[Any, ...], call_kwargs: dict[str, Any]) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        if "period" in call_kwargs or not call_args:
+            return call_args, {**call_kwargs, "period": "1mo"}
+        return ("1mo", *call_args[1:]), dict(call_kwargs)
+
     def _patched_history(self: Any, *args: Any, **kwargs: Any) -> Any:
-        df = orig_history(self, *args, **kwargs)
+        sym = str(getattr(self, "ticker", "") or "").strip()
+        sym_up = sym.upper()
+        req_period = kwargs.get("period") if "period" in kwargs else (args[0] if args else None)
+        has_explicit_dates = kwargs.get("start") is not None or kwargs.get("end") is not None or len(args) >= 3
+        slice_tail = 0
+        call_args, call_kwargs = args, kwargs
+        if not has_explicit_dates and req_period == "5d" and (sym_up.endswith("=F") or sym_up.endswith(".CBT")):
+            call_args, call_kwargs = _with_1mo_period(args, kwargs)
+            slice_tail = 5
+
+        df = orig_history(self, *call_args, **call_kwargs)
+        if (
+            not slice_tail
+            and not has_explicit_dates
+            and req_period == "5d"
+            and (df is None or (hasattr(df, "__len__") and len(df) == 0))
+        ):
+            r_args, r_kwargs = _with_1mo_period(args, kwargs)
+            df = orig_history(self, *r_args, **r_kwargs)
+            slice_tail = 5
+
         try:
             if df is not None and hasattr(df, "columns") and "Close" in df.columns and len(df) > 1:
                 close_col = df["Close"]
@@ -917,12 +942,13 @@ def apply_yfinance_compat(yf_mod: Any) -> None:
                         trim_end -= 1
                     if 0 < trim_end < n:
                         df = df.iloc[:trim_end].copy()
-                        sym = str(getattr(self, "ticker", "") or "").strip()
                         if sym:
                             print(
                                 f"  [yf-compat] {sym}: 剔除末尾 {n - trim_end} 根 Close=NaN 占位空行（保留最近有效收盘）",
                                 flush=True,
                             )
+            if slice_tail and df is not None and hasattr(df, "iloc") and len(df) > slice_tail:
+                df = df.iloc[-slice_tail:].copy()
         except Exception:
             pass
         return df

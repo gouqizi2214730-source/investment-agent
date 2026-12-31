@@ -710,8 +710,11 @@ def run_weekly_pipeline(
         )
         _log(f"{'✅' if r_res.returncode == 0 else '⚠️'} 周报生成结束 (exit={r_res.returncode}, 耗时 {r_res.elapsed_sec:.1f}s)")
     else:
-        if generate_report and not _is_cancelled() and not allow_formal:
-            _log("⚠️ 关键步骤未全部通过或 Gate A 未放行，已跳过自动周报初稿生成；可在排查失败步骤后重试，或点击「📝 生成周报初稿」手动触发。")
+        if not _is_cancelled():
+            if generate_report and not allow_formal:
+                _log("⚠️ 关键步骤未全部通过或 Gate A 未放行，已跳过自动周报初稿生成；可在排查失败步骤后重试，或点击「📝 生成周报初稿」手动触发。")
+            elif not generate_report and allow_formal:
+                _log("ℹ️ 本次未勾选「完成后生成周报」（仅执行15步采集）；当日快照与锚点已就绪，点击「📝 生成周报初稿」即可直接生成并发布周报。")
         reports = list_weekly_reports(base)
         latest_report = str(reports[0]) if reports else ""
 

@@ -378,10 +378,10 @@ ENDPOINT_CATALOG: tuple[EndpointSpec, ...] = (
         group="欧洲央行 / 德央行 / Eurostat",
         name="欧元区 HICP 同比通胀 (ECB CSV)",
         kind="url",
-        default_value="https://data-api.ecb.europa.eu/service/data/ICP/M.U2.N.000000.4.ANR?format=csvdata",
+        default_value="https://data-api.ecb.europa.eu/service/data/HICP/M.U2.N.000000.4D0.ANR?format=csvdata",
         upstream_target="https://data-api.ecb.europa.eu/service/data/ICP/M.U2.N.000000.4.ANR?format=csvdata",
         used_by="ea_market_collector.py",
-        note="欧元区调和 CPI 同比序列",
+        note="ECB 于 2026-02 停用旧 ICP 数据集并切换至 HICP(4D0)，桌面端已自动路由至新官方序列",
     ),
     EndpointSpec(
         id="EP_BBK_BUND_10Y",
@@ -592,6 +592,8 @@ def _effective_value(spec: EndpointSpec, cfg: dict[str, Any] | None = None) -> s
     else:
         val = os.environ.get(spec.id, "").strip()
     if val:
+        if spec.id == "EP_ECB_HICP_URL" and val.rstrip("/") == spec.upstream_target.rstrip("/"):
+            return spec.default_value
         return val
     # Allow explicit empty for clearable keys (empty default)
     if spec.default_value == "":

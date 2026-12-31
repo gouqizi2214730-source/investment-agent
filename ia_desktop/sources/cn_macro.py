@@ -13,6 +13,8 @@
 """
 from __future__ import annotations
 
+import html as _html
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -33,23 +35,27 @@ DJ_VALUATION_INDEX_MAP: dict[str, str] = {
     "000852.SH": "SH000852",
 }
 DEFAULT_DJ_VALUATION_URL = "https://danjuanfunds.com/djapi/index_eva/dj"
+DEFAULT_PBOC_STAT_INDEX = "http://www.pbc.gov.cn/diaochatongjisi/116219/index.html"
 EM_SOURCE_LABEL = "em_datacenter"
 DJ_SOURCE_LABEL = "danjuan_index_eva"
+PBOC_SF_SOURCE_LABEL = "pboc_official"
 
 _SHANGHAI_TZ = timezone(timedelta(hours=8))
 _RELABEL_KEYS: dict[str, str] = {}
 _RELABEL_VALUATION: dict[str, dict[str, Any]] = {}
 _DJ_CACHE: dict[str, dict[str, Any]] | None = None
 _OMO_OPS_CACHE: list[dict[str, Any]] | None = None
+_PBOC_SF_ACTIVE: bool = False
 
 
 def reset_cn_macro_state() -> None:
     """Clear per-process caches and relabel registries (for unit tests)."""
-    global _DJ_CACHE, _OMO_OPS_CACHE
+    global _DJ_CACHE, _OMO_OPS_CACHE, _PBOC_SF_ACTIVE
     _RELABEL_KEYS.clear()
     _RELABEL_VALUATION.clear()
     _DJ_CACHE = None
     _OMO_OPS_CACHE = None
+    _PBOC_SF_ACTIVE = False
 
 
 def parse_cn_monthly_rows(payload: Any, src_col: str, out_col: str) -> list[dict[str, Any]]:
@@ -173,7 +179,7 @@ def fetch_index_valuation_df(
 
 
 def relabel_macro_sources(all_data: Any) -> list[str]:
-    """Rewrite ``macro.<key>.source`` for keys served by the EM fallback (only if still ``tushare_pro``)."""
+    """Rewrite ``macro.<key>.source`` for keys served by EM or official PBOC fallbacks."""
     changed: list[str] = []
     macro = all_data.get("macro") if isinstance(all_data, dict) else None
     if not isinstance(macro, dict):
@@ -184,7 +190,112 @@ def relabel_macro_sources(all_data: Any) -> list[str]:
             item["source"] = EM_SOURCE_LABEL
             item["source_note"] = f"东财 datacenter-web {report}（国家统计局发布口径；Tushare 不可用时的桌面端回退）"
             changed.append(key)
+    if _PBOC_SF_ACTIVE:
+        sf_item = macro.get("sf_flow")
+        if isinstance(sf_item, dict) and sf_item.get("source") == "mofcom_direct":
+            sf_item["source"] = PBOC_SF_SOURCE_LABEL
+            sf_item["source_note"] = "中国人民银行调查统计司《社会融资规模增量统计表》(亿元)"
+            changed.append("sf_flow")
     return changed
+
+
+def _resolve_pboc_url(href: str) -> str:
+    h = (href or "").strip()
+    if h.startswith(("http://", "https://")):
+        return h
+    return f"{cnext.DEFAULT_PBOC_ORIGIN}/{h.lstrip('/')}"
+
+
+def parse_pboc_annual_stat_links(index_html: str) -> list[tuple[str, str]]:
+    """Return ``[(year, url_or_path)]`` sorted newest-first from PBOC ``diaochatongjisi`` index HTML."""
+    found: dict[str, str] = {}
+    for m in re.finditer(
+        r'href="([^"]*/diaochatongjisi/116219/116319/[^"]+)"[^>]*>\s*(20\d{2})\s*年统计数据\s*<',
+        index_html or "",
+    ):
+        yr, path = m.group(2), m.group(1).strip()
+        found.setdefault(yr, path)
+    return [(yr, found[yr]) for yr in sorted(found, reverse=True)]
+
+
+def parse_pboc_shrzgm_subpage_link(annual_html: str) -> str:
+    """Extract the ``shrzgm/index.html`` link from a PBOC annual statistics page."""
+    m = re.search(r'href="([^"]+/shrzgm/index\.html)"', annual_html or "", re.IGNORECASE)
+    if m:
+        return m.group(1).strip()
+    m2 = re.search(r'href="([^"]+)"[^>]*>[^<]*社会融资规模', annual_html or "")
+    return m2.group(1).strip() if m2 else ""
+
+
+def parse_pboc_shrzgm_flow_htm_link(sub_html: str) -> str:
+    """Extract the ``.htm`` table link for Social Financing **Flow (增量)** — never Stock (存量)."""
+    for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", sub_html or "", flags=re.S | re.I):
+        if ("增量" in tr or "(Flow)" in tr) and "存量" not in tr and "(Stock)" not in tr:
+            hm = re.search(r'href="([^"]+\.htm)"', tr, flags=re.I)
+            if hm:
+                return hm.group(1).strip()
+    return ""
+
+
+def parse_pboc_shrzgm_htm_table(table_html: str) -> list[dict[str, Any]]:
+    """Parse PBOC ``社会融资规模增量统计表`` HTML into ``[{"date": "YYYYMM", "tiosfs": float}]`` (亿元)."""
+    txt = _html.unescape(table_html or "")
+    if ("社会融资规模增量" not in txt and "Aggregate Financing to the Real Economy (Flow)" not in txt) or "社会融资规模存量统计表" in txt:
+        return []
+    if "亿元" not in txt and "100 million Yuan" not in txt:
+        return []
+    by_ym: dict[str, dict[str, Any]] = {}
+    for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", txt, flags=re.S | re.I):
+        cells = [
+            re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", td)).strip()
+            for td in re.findall(r"<td[^>]*>(.*?)</td>", tr, flags=re.S | re.I)
+        ]
+        cells = [c for c in cells if c]
+        if len(cells) < 2:
+            continue
+        dm = re.fullmatch(r"(20\d{2})\s*[.\-/年]\s*(\d{1,2})\s*月?", cells[0])
+        if not dm:
+            continue
+        yr, mo = dm.group(1), int(dm.group(2))
+        if not 1 <= mo <= 12:
+            continue
+        flow_v = cndc._finite_float(cells[1].replace(",", ""))
+        if flow_v is None:
+            continue
+        ym = f"{yr}{mo:02d}"
+        rec: dict[str, Any] = {"date": ym, "tiosfs": round(flow_v, 2)}
+        if len(cells) >= 3:
+            loan_v = cndc._finite_float(cells[2].replace(",", ""))
+            if loan_v is not None:
+                rec["rmblaon"] = round(loan_v, 2)
+        by_ym[ym] = rec
+    return [by_ym[k] for k in sorted(by_ym)]
+
+
+def fetch_pboc_shrzgm_rows(*, text_fetcher: Callable[[str], str] | None = None) -> list[dict[str, Any]]:
+    """Fetch official PBOC monthly Social Financing Flow rows (in 亿元) across latest annual tables."""
+    fetch = text_fetcher or (lambda u: cnext._default_fetch_text(u, referer=DEFAULT_PBOC_STAT_INDEX, timeout=10.0))
+    idx_html = fetch(DEFAULT_PBOC_STAT_INDEX)
+    annual_links = parse_pboc_annual_stat_links(idx_html)
+    merged: dict[str, dict[str, Any]] = {}
+    for _yr, annual_href in annual_links[:2]:
+        try:
+            annual_url = _resolve_pboc_url(annual_href)
+            sub_href = parse_pboc_shrzgm_subpage_link(fetch(annual_url))
+            if not sub_href:
+                continue
+            sub_url = _resolve_pboc_url(sub_href)
+            htm_href = parse_pboc_shrzgm_flow_htm_link(fetch(sub_url))
+            if not htm_href:
+                continue
+            rows = parse_pboc_shrzgm_htm_table(fetch(_resolve_pboc_url(htm_href)))
+            for r in rows:
+                merged[r["date"]] = r
+            if merged:
+                break
+        except Exception:
+            continue
+    return [merged[k] for k in sorted(merged)]
 
 
 def relabel_valuation_sources(all_data: Any) -> list[str]:
@@ -272,14 +383,42 @@ def _install_save_relabel() -> None:
         except Exception:
             pass
 
+    # Install PBOC official Social Financing Flow loader ahead of MOFCOM's frozen 2026-04 mirror
+    orig_shrzgm = getattr(main_mod, "_shrzgm_rows", None)
+    if callable(orig_shrzgm) and not getattr(orig_shrzgm, "_ia_pboc_sf_wired", False):
+        def _pboc_first_shrzgm_rows() -> Any:
+            global _PBOC_SF_ACTIVE
+            try:
+                pboc_rows = fetch_pboc_shrzgm_rows()
+                if pboc_rows:
+                    _PBOC_SF_ACTIVE = True
+                    last_r = pboc_rows[-1]
+                    ym = f"{last_r['date'][:4]}-{last_r['date'][4:6]}"
+                    cndc._safe_print(
+                        f"  [cn-macro-compat] sf_flow 已直连人民银行调查统计司《社会融资规模增量统计表》"
+                        f"（最新 {ym}={last_r['tiosfs']} 亿元，替代停更的商务部镜像）"
+                    )
+                    return pboc_rows
+            except Exception:
+                pass
+            return orig_shrzgm()
+
+        setattr(_pboc_first_shrzgm_rows, "_ia_pboc_sf_wired", True)
+        try:
+            setattr(main_mod, "_shrzgm_rows", _pboc_first_shrzgm_rows)
+        except Exception:
+            pass
+
     orig = getattr(main_mod, "save_data", None)
     if not callable(orig) or getattr(orig, "_ia_cn_macro_relabel", False):
         return
 
     def _save_data(all_data: Any, *args: Any, **kwargs: Any) -> Any:
         try:
+            macro_sec = all_data.get("macro") if isinstance(all_data, dict) else {}
             for key in relabel_macro_sources(all_data):
-                print(f"  [cn-macro-compat] {key}: 来源标注已更正为 {EM_SOURCE_LABEL}", flush=True)
+                src_lbl = (macro_sec.get(key) or {}).get("source", EM_SOURCE_LABEL) if isinstance(macro_sec, dict) else EM_SOURCE_LABEL
+                print(f"  [cn-macro-compat] {key}: 来源标注已更正为 {src_lbl}", flush=True)
             val_changed = relabel_valuation_sources(all_data)
             if val_changed:
                 print(
