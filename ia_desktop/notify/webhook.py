@@ -211,13 +211,15 @@ def _default_post_json(url: str, payload: dict[str, Any], timeout: float = 12.0)
     from ia_desktop.net.proxy import ca_bundle_verify, requests_session_candidates
 
     last_err: Exception | None = None
-    for _lbl, trust_env, proxies in requests_session_candidates(url):
+    for _lbl, trust_env, proxies in requests_session_candidates(url, reload_global_proxy=True):
         sess = requests.Session()
         sess.trust_env = trust_env
+        if not trust_env:
+            sess.verify = ca_bundle_verify()
         if proxies:
             sess.proxies.update(proxies)
         try:
-            resp = sess.post(url, json=payload, timeout=timeout, verify=ca_bundle_verify())
+            resp = sess.post(url, json=payload, timeout=timeout)
             return resp.status_code, (resp.text or "")[:300]
         except Exception as exc:
             last_err = exc
@@ -236,6 +238,8 @@ def send_webhook_notification(
     poster: Callable[[str, dict[str, Any]], tuple[int, str]] | None = None,
 ) -> dict[str, Any]:
     """Send notification to configured webhook and return ``{"ok": bool, "message": str}``."""
+    import json as _json
+
     eff = cfg if isinstance(cfg, dict) else load_notify_config()
     ch = str(eff.get("channel") or "feishu")
     try:
@@ -252,11 +256,24 @@ def send_webhook_notification(
     try:
         status, body = (poster or _default_post_json)(url, payload)
         if 200 <= status < 300:
-            # Feishu / WeCom return {"code":0} or {"errcode":0} on HTTP 200
-            if '"errcode":' in body and '"errcode":0' not in body.replace(" ", ""):
-                return {"ok": False, "channel": ch, "message": f"服务端返回错误: {body[:160]}"}
-            if '"code":' in body and '"code":0' not in body.replace(" ", "") and ch == "feishu":
-                return {"ok": False, "channel": ch, "message": f"飞书返回错误: {body[:160]}"}
+            parsed: Any = None
+            try:
+                parsed = _json.loads(body)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict):
+                if parsed.get("errcode") not in (None, 0):
+                    return {"ok": False, "channel": ch, "message": f"服务端返回错误: {body[:160]}"}
+                if ch == "feishu" and parsed.get("code") not in (None, 0):
+                    return {"ok": False, "channel": ch, "message": f"飞书返回错误: {body[:160]}"}
+                if ch == "telegram" and parsed.get("ok") is False:
+                    return {"ok": False, "channel": ch, "message": f"Telegram 返回错误: {parsed.get('description') or body[:160]}"}
+            else:
+                compact = body.replace(" ", "")
+                if '"errcode":' in compact and '"errcode":0' not in compact:
+                    return {"ok": False, "channel": ch, "message": f"服务端返回错误: {body[:160]}"}
+                if ch == "feishu" and '"code":' in compact and '"code":0' not in compact:
+                    return {"ok": False, "channel": ch, "message": f"飞书返回错误: {body[:160]}"}
             return {"ok": True, "channel": ch, "message": f"推送成功 ({ch}, HTTP {status})"}
         return {"ok": False, "channel": ch, "message": f"HTTP {status}: {body[:160]} ({_redact_url(url)})"}
     except Exception as exc:

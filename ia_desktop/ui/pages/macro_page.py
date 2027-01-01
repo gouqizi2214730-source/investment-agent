@@ -1,6 +1,7 @@
 """Page 0: Global Macro Overview (real coverage matrix, KPI cards, filterable indicators, market trend chart & CN extended)."""
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime
 from typing import Any
@@ -370,8 +371,8 @@ class MacroPage(QWidget):
         self.sec_combo.blockSignals(False)
         self._render_cn_extended(cnext.load_latest_cn_extended())
 
-    def _render_cn_extended(self, doc: dict[str, Any]) -> None:
-        if not doc:
+    def _render_cn_extended(self, doc: dict[str, Any] | None) -> None:
+        if not isinstance(doc, dict) or not doc:
             self.lbl_cn_ext_summary.setText(
                 "尚无 A 股扩展快照。点击右侧「🔄 实时刷新 A 股扩展指标」或运行第 2 步 A 股采集后，将在此展示全 A 涨跌广度、20 大行业主力净流、6 大宽基 ETF 份额规模、10Y 中债/中美利差及央行逆回购动态。"
             )
@@ -446,15 +447,27 @@ class MacroPage(QWidget):
     def _refresh_cn_extended_live(self) -> None:
         self.lbl_cn_ext_summary.setText("正在实时拉取东财全A涨跌广度、20大行业资金、6大宽基ETF、中债收益率及人民银行逆回购公告...")
 
-        def _fetch_cn_ext() -> dict[str, Any]:
+        def _fetch_cn_ext() -> str:
             _path, doc = cnext.save_cn_extended_snapshot()
-            return doc
+            return json.dumps(doc or {}, ensure_ascii=False)
 
-        def _done_cn_ext(doc: dict[str, Any], err: str | None) -> None:
+        def _done_cn_ext(raw_doc: str, err: str | None) -> None:
             if err:
                 self.lbl_cn_ext_summary.setText(f"拉取 A 股扩展指标失败: {err}")
                 return
-            self._render_cn_extended(doc or {})
+            doc: dict[str, Any] = {}
+            if isinstance(raw_doc, dict):
+                doc = raw_doc
+            elif isinstance(raw_doc, str) and raw_doc.strip():
+                try:
+                    parsed = json.loads(raw_doc)
+                    if isinstance(parsed, dict):
+                        doc = parsed
+                except Exception:
+                    doc = cnext.load_latest_cn_extended()
+            else:
+                doc = cnext.load_latest_cn_extended()
+            self._render_cn_extended(doc)
 
         self.ctx.run_bg("刷新A股扩展指标", _fetch_cn_ext, _done_cn_ext)
 

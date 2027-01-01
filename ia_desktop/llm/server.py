@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import json
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from ia_desktop.llm.client import chat_completion
 from ia_desktop.llm.presets import PROVIDER_PRESETS, list_provider_presets, resolve_llm_config
+
+_MAX_BODY_BYTES = 10 * 1024 * 1024
 
 
 def make_api_handler(default_config: dict[str, Any] | None = None):
@@ -29,14 +32,15 @@ def make_api_handler(default_config: dict[str, Any] | None = None):
             self.end_headers()
 
         def do_GET(self) -> None:
-            if self.path == "/health":
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/health":
                 cfg = default_config or resolve_llm_config()
                 self._send_json(200, {"status": "ok", "provider": cfg.get("provider"), "model": cfg.get("model")})
                 return
-            if self.path == "/api/providers":
+            if path == "/api/providers":
                 self._send_json(200, {"providers": list_provider_presets()})
                 return
-            if self.path == "/v1/models":
+            if path == "/v1/models":
                 cfg = default_config or resolve_llm_config()
                 models = [
                     {"id": cfg.get("model") or p.default_model, "object": "model", "owned_by": p.key}
@@ -45,7 +49,7 @@ def make_api_handler(default_config: dict[str, Any] | None = None):
                 ]
                 self._send_json(200, {"object": "list", "data": models})
                 return
-            if self.path == "/api/update/check":
+            if path == "/api/update/check":
                 try:
                     import updater
 
@@ -53,7 +57,7 @@ def make_api_handler(default_config: dict[str, Any] | None = None):
                 except Exception as exc:
                     self._send_json(500, {"error": str(exc)})
                 return
-            if self.path == "/api/datasources":
+            if path == "/api/datasources":
                 try:
                     import data_sources
 
@@ -70,14 +74,21 @@ def make_api_handler(default_config: dict[str, Any] | None = None):
             self._send_json(404, {"error": "Not found"})
 
         def do_POST(self) -> None:
-            if self.path not in ("/v1/chat/completions", "/api/datasources"):
+            path = urllib.parse.urlsplit(self.path).path
+            if path not in ("/v1/chat/completions", "/api/datasources"):
                 self._send_json(404, {"error": "Not found"})
                 return
-            length = int(self.headers.get("Content-Length", "0") or 0)
-            raw_body = self.rfile.read(length) if length > 0 else b"{}"
             try:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                if length < 0 or length > _MAX_BODY_BYTES:
+                    self._send_json(413, {"error": f"Invalid Content-Length: {length}"})
+                    return
+                raw_body = self.rfile.read(length) if length > 0 else b"{}"
                 body = json.loads(raw_body.decode("utf-8"))
-                if self.path == "/api/datasources":
+                if not isinstance(body, dict):
+                    self._send_json(400, {"error": "Request body must be a JSON object"})
+                    return
+                if path == "/api/datasources":
                     import data_sources
 
                     action = str(body.get("action", "save")).strip().lower()
@@ -90,7 +101,7 @@ def make_api_handler(default_config: dict[str, Any] | None = None):
                         self._send_json(200, {"ok": True, "results": data_sources.test_all_data_sources()})
                     elif action == "update":
                         group = str(body.get("group") or "all")
-                        update_fn = getattr(data_sources, "run_macro_update_with_progress", None) or getattr(data_sources, "run_macro_update")
+                        update_fn = getattr(data_sources, "run_macro_update_with_progress", None) or data_sources.run_macro_update
                         self._send_json(200, {"ok": True, "result": update_fn(group=group)})
                     else:
                         self._send_json(400, {"error": f"Unknown action: {action}"})

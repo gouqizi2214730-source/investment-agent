@@ -4,13 +4,31 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 from typing import Any
 
 from ia_desktop.core.config import DEFAULT_SOURCE_CONFIG, get_endpoint
 from ia_desktop.net import transport
 from ia_desktop.sources.parsers import fetch_fred_batch, make_metric_entry
+
+
+def _extract_pts(records: list[dict[str, Any]], date_key: str, val_key: str) -> list[tuple[str, float]]:
+    pts: list[tuple[str, float]] = []
+    for r in records:
+        d = r.get(date_key)
+        raw_v = r.get(val_key)
+        if not d or raw_v in (None, "", "*", "-", "N/A"):
+            continue
+        try:
+            fv = float(raw_v)
+            if math.isfinite(fv):
+                pts.append((str(d), fv))
+        except (TypeError, ValueError):
+            continue
+    return pts
 
 
 def fetch_hkma_all(timeout: float = 16.0) -> dict[str, Any]:
@@ -50,7 +68,7 @@ def fetch_hkma_all(timeout: float = 16.0) -> dict[str, Any]:
                 ("ir_6m", "HKMA_HIBOR_6M", "香港 6 个月 HIBOR 定盘利率"),
                 ("ir_12m", "HKMA_HIBOR_12M", "香港 12 个月 HIBOR 定盘利率"),
             ]:
-                pts = [(str(r["end_of_day"]), float(r[field])) for r in records if r.get("end_of_day") and r.get(field) is not None]
+                pts = _extract_pts(records, "end_of_day", field)
                 if pts:
                     metrics[mid] = make_metric_entry(mid, "HK", "HKMA 香港金管局", "港元利率", label, "%", pts)
         except Exception as exc:
@@ -69,7 +87,7 @@ def fetch_hkma_all(timeout: float = 16.0) -> dict[str, Any]:
                 ("cny", "HKMA_CNYHKD", "人民币兑港元汇率 (CNY/HKD)", "港元汇率", "HKD"),
                 ("neeri_2020_trade_wgt", "HKMA_EERI", "香港港汇贸易加权名义有效汇率指数 (EERI)", "港元汇率", "指数"),
             ]:
-                pts = [(str(r["end_of_day"]), float(r[field])) for r in records if r.get("end_of_day") and r.get(field) is not None]
+                pts = _extract_pts(records, "end_of_day", field)
                 if pts:
                     metrics[mid] = make_metric_entry(mid, "HK", "HKMA 香港金管局", cat, label, unit, pts)
         except Exception as exc:
@@ -89,7 +107,7 @@ def fetch_hkma_all(timeout: float = 16.0) -> dict[str, Any]:
                 ("outstanding_efbn", "HKMA_EFBN_OUTSTANDING", "香港未偿还外汇基金票据及债券总额"),
                 ("cert_of_indebt", "HKMA_CERT_INDEBT", "香港银行负债证明书总额"),
             ]:
-                pts = [(str(r["end_of_date"]), float(r[field])) for r in records if r.get("end_of_date") and r.get(field) is not None]
+                pts = _extract_pts(records, "end_of_date", field)
                 if pts:
                     metrics[mid] = make_metric_entry(mid, "HK", "HKMA 香港金管局", "银行流动性与货币基础", label, "百万港元", pts)
         except Exception as exc:
@@ -107,7 +125,7 @@ def fetch_hkma_all(timeout: float = 16.0) -> dict[str, Any]:
                 ("disc_win_base_rate", "HKMA_BASE_RATE", "香港金管局贴现窗基本利率 (Base Rate)", "港元利率", "%"),
                 ("intraday_movements_of_aggregate_balance_at_1600", "HKMA_INTRADAY_LIQ", "香港银行体系日间总结余头寸 (16:00)", "银行流动性与货币基础", "百万港元"),
             ]:
-                pts = [(str(r["end_of_date"]), float(r[field])) for r in records if r.get("end_of_date") and r.get(field) is not None]
+                pts = _extract_pts(records, "end_of_date", field)
                 if pts:
                     metrics[mid] = make_metric_entry(mid, "HK", "HKMA 香港金管局", cat, label, unit, pts)
         except Exception as exc:
@@ -126,7 +144,7 @@ def fetch_hkma_all(timeout: float = 16.0) -> dict[str, Any]:
                 ("all_ais_hkd", "HKMA_DEPOSITS_HKD", "香港认可机构港元客户存款总额"),
                 ("all_ais_fc", "HKMA_DEPOSITS_FC", "香港认可机构外币客户存款总额"),
             ]:
-                pts = [(str(r["end_of_month"]), float(r[field])) for r in records if r.get("end_of_month") and r.get(field) is not None]
+                pts = _extract_pts(records, "end_of_month", field)
                 if pts:
                     metrics[mid] = make_metric_entry(mid, "HK", "HKMA 香港金管局", "银行存款与信贷", label, "百万港元", pts)
         except Exception as exc:
@@ -145,13 +163,7 @@ def fetch_hkma_all(timeout: float = 16.0) -> dict[str, Any]:
                 ("new_loans_approved_amt", "HKMA_MORTGAGE_NEW_APPROVED", "香港当月新批出住宅按揭贷款额", "百万港元"),
                 ("delinquency_ratio", "HKMA_MORTGAGE_DELINQUENCY", "香港住宅按揭贷款拖欠比率", "%"),
             ]:
-                pts = []
-                for r in records:
-                    if r.get("end_of_month") and r.get(field) not in (None, "", "*"):
-                        try:
-                            pts.append((str(r["end_of_month"]), float(r[field])))
-                        except ValueError:
-                            pass
+                pts = _extract_pts(records, "end_of_month", field)
                 if pts:
                     metrics[mid] = make_metric_entry(mid, "HK", "HKMA 香港金管局", "银行存款与信贷", label, unit, pts)
         except Exception as exc:
@@ -187,7 +199,7 @@ def fetch_boj_all(timeout: float = 14.0) -> dict[str, Any]:
                     try:
                         y, m, d = cells[0].split("/")
                         obs_d = f"{int(y):04d}-{int(m):02d}-{int(d):02d}"
-                        col_map = dict(zip(header, cells))
+                        col_map = dict(zip(header, cells, strict=False))
                         for t_col in ("2Y", "5Y", "10Y", "30Y"):
                             raw_v = col_map.get(t_col, "")
                             if raw_v and raw_v != "-":
@@ -283,7 +295,8 @@ def fetch_ecb_all(timeout: float = 14.0) -> dict[str, Any]:
     metrics: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
 
-    # (A) Eurostat 欧盟统计局官方 JSON-stat 2.0: 欧元区 HICP 年度同比通胀率 (%)
+    # (A) Eurostat / ECB 官方欧元区 HICP 年度同比通胀率 (%) — 优先取最新月份，避免旧 CP00 口径停更于 2025-12
+    eu_pts: list[tuple[str, float]] = []
     eu_url = get_endpoint("EUROSTAT_BASE_URL")
     if eu_url == DEFAULT_SOURCE_CONFIG["EUROSTAT_BASE_URL"]:
         eu_url = eu_url.replace("lastTimePeriod=12", "lastTimePeriod=24")
@@ -293,18 +306,49 @@ def fetch_ecb_all(timeout: float = 14.0) -> dict[str, Any]:
             eu = json.loads(body_eu)
             time_idx = eu["dimension"]["time"]["category"]["index"]
             vals = eu["value"]
-            pts = []
             for period, idx in sorted(time_idx.items(), key=lambda x: x[1]):
                 v = vals.get(str(idx))
                 if v is not None:
-                    pts.append((period, float(v)))
-            if pts:
-                metrics["EUROSTAT_HICP_YOY"] = make_metric_entry(
-                    "EUROSTAT_HICP_YOY", "EA", "ECB 欧洲央行 / Eurostat",
-                    "欧元区通胀与实体经济", "欧元区 HICP 调和CPI同比通胀率 (Eurostat)", "%", pts,
-                )
+                    fv = float(v)
+                    if math.isfinite(fv):
+                        eu_pts.append((str(period), fv))
         except Exception as exc:
             errors.append(f"Eurostat HICP parse: {exc}")
+
+    # 若 Eurostat 返回空或已滞后超过 3 个月，补拉 ECB 官方 HICP (4D0) CSV 序列取更新者
+    now_dt = datetime.now()
+    stale_cutoff = f"{now_dt.year - 1 if now_dt.month <= 3 else now_dt.year:04d}-{((now_dt.month - 4) % 12) + 1:02d}"
+    if not eu_pts or eu_pts[-1][0][:7] < stale_cutoff:
+        ecb_hicp_url = get_endpoint("EP_ECB_HICP_URL")
+        if ecb_hicp_url:
+            sep = "&" if "?" in ecb_hicp_url else "?"
+            ok_eh, _, body_eh, _ = transport._http_get_text(
+                f"{ecb_hicp_url}{sep}lastNObservations=24", timeout=timeout
+            )
+            if ok_eh and body_eh:
+                try:
+                    ecb_pts: list[tuple[str, float]] = []
+                    for row in csv.DictReader(io.StringIO(body_eh)):
+                        tp = (row.get("TIME_PERIOD") or "").strip()
+                        ov = (row.get("OBS_VALUE") or "").strip()
+                        if tp and ov not in ("", ".", "NaN"):
+                            try:
+                                fv = float(ov)
+                                if math.isfinite(fv):
+                                    ecb_pts.append((tp, fv))
+                            except ValueError:
+                                continue
+                    ecb_pts.sort(key=lambda x: x[0])
+                    if ecb_pts and (not eu_pts or ecb_pts[-1][0] > eu_pts[-1][0]):
+                        eu_pts = ecb_pts
+                except Exception as exc:
+                    errors.append(f"ECB HICP parse: {exc}")
+
+    if eu_pts:
+        metrics["EUROSTAT_HICP_YOY"] = make_metric_entry(
+            "EUROSTAT_HICP_YOY", "EA", "ECB 欧洲央行 / Eurostat",
+            "欧元区通胀与实体经济", "欧元区 HICP 调和CPI同比通胀率 (ECB/Eurostat)", "%", eu_pts,
+        )
 
     # (B) ECB Data Portal SDMX & 欧元区全维度序列 (并行拉取)
     series_defs = [
@@ -398,6 +442,7 @@ def fetch_bis_all(timeout: float = 16.0) -> dict[str, Any]:
     ok_imf, body_imf = fetched.get("imf", (False, ""))
     if ok_imf:
         try:
+            max_yr = str(datetime.now().year + 1)
             imf_vals = json.loads(body_imf).get("values", {}).get("NGDP_RPCH", {})
             imf_map = {
                 "USA": ("US", "美国"),
@@ -408,7 +453,7 @@ def fetch_bis_all(timeout: float = 16.0) -> dict[str, Any]:
             }
             for iso3, (reg_code, cname) in imf_map.items():
                 c_dict = imf_vals.get(iso3, {})
-                pts = sorted([(str(yr), round(float(v), 2)) for yr, v in c_dict.items() if str(yr) <= "2027" and v is not None])
+                pts = sorted([(str(yr), round(float(v), 2)) for yr, v in c_dict.items() if str(yr) <= max_yr and v is not None])
                 if pts:
                     mid = f"IMF_GDP_GROWTH_{reg_code}"
                     metrics[mid] = make_metric_entry(

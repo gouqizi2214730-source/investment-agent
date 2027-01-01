@@ -292,7 +292,7 @@ def is_collector_fresh_today(base: Path, script: str, ymd: str | None = None) ->
             if target.stat().st_size < 64:
                 return False, ""
             doc = read_json_file(target, default=None)
-            if not isinstance(doc, dict) or not doc:
+            if not isinstance(doc, dict) or not doc or doc.get("_desktop_cb_seed"):
                 return False, ""
             has_body = any(
                 bool(doc.get(k))
@@ -319,10 +319,14 @@ def is_collector_fresh_today(base: Path, script: str, ymd: str | None = None) ->
 def is_research_four_pack_ready(base: Path, ymd: str) -> bool:
     """Return True if today's authoritative snapshot, scorecard, data pack, and anchors are already verified."""
     daily = base / "data" / "daily"
+    weekly = base / "data" / "weekly"
+    pack_path = weekly / f"data_pack_{ymd}.md"
+    if not pack_path.is_file():
+        pack_path = daily / f"data_pack_{ymd}.md"
     required = (
         daily / f"anchors_{ymd}.json",
         daily / f"anchors_{ymd}.meta.json",
-        daily / f"data_pack_{ymd}.md",
+        pack_path,
         daily / f"scorecard_{ymd}.json",
     )
     if not all(p.is_file() and p.stat().st_size >= 32 for p in required):
@@ -509,10 +513,12 @@ def run_weekly_pipeline(
     for i, o in enumerate(outcomes):
         _step_evt(i, o)
 
-    # Sync Five Central Banks live cache first (reuse recent cache on skip_fresh_today)
+    # Sync Five Central Banks live cache first (reuse today's cache on skip_fresh_today)
     if not _is_cancelled():
+        today_iso = start_time.strftime("%Y-%m-%d")
         cb_cached = load_cached_central_banks() if skip_fresh_today else {}
-        if skip_fresh_today and isinstance(cb_cached, dict) and (cb_cached.get("metrics") or []):
+        cb_is_today = isinstance(cb_cached, dict) and str(cb_cached.get("updated_at") or "").startswith(today_iso)
+        if skip_fresh_today and cb_is_today and (cb_cached.get("metrics") or []):
             _log(f"⚡ 五大央行底座命中今日缓存: {len(cb_cached.get('metrics') or [])} 项指标 (增量复用)")
         else:
             _prog(6, "正在同步五大央行实时数据底座 (HKMA/BOJ/Fed/ECB/BIS)...")

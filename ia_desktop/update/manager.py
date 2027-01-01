@@ -186,6 +186,9 @@ def perform_upgrade(
                     if block:
                         fh.write(block)
                         written += len(block)
+        except Exception:
+            part_path.unlink(missing_ok=True)
+            raise
         finally:
             stream_ctx = getattr(resp, "_ia_stream_ctx", None)
             if stream_ctx is not None:
@@ -197,7 +200,12 @@ def perform_upgrade(
             return {"status": "download_incomplete", "downloaded": written, "expected": expected, **info}
         if "setup" in asset_name.lower() and asset_name.lower().endswith(".exe"):
             tmp_path = Path(tempfile.gettempdir()) / asset_name
-            os.replace(part_path, tmp_path)
+            try:
+                os.replace(part_path, tmp_path)
+            except PermissionError:
+                tag_safe = "".join(c for c in str(info.get("latest_version") or "new") if c.isalnum() or c in "._-")
+                tmp_path = Path(tempfile.gettempdir()) / f"{Path(asset_name).stem}_{tag_safe}_{os.getpid()}.exe"
+                os.replace(part_path, tmp_path)
             subprocess.Popen(
                 [str(tmp_path), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"],
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

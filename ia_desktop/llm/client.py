@@ -216,12 +216,39 @@ def chat_completion(
         break
     raise_for_status_with_detail(resp)
     data = resp.json()
+    return {"content": _chat_completion_content(data), "model": data.get("model", model), "raw": data}
+
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
+
+
+def _strip_think_tags(text: str) -> str:
+    """Strip inline ``<think>...</think>`` reasoning blocks when answer text follows."""
+    s = str(text or "")
+    if "<think>" not in s:
+        return s
+    cleaned = _THINK_BLOCK_RE.sub("", s).strip()
+    if cleaned:
+        return cleaned
+    if "</think>" not in s and s.lstrip().startswith("<think>"):
+        return ""
+    return s
+
+
+def _extract_choice_content(msg_obj: dict[str, Any]) -> str:
+    raw = str(msg_obj.get("content") or "")
+    cleaned = _strip_think_tags(raw) if raw else ""
+    if cleaned:
+        return cleaned
+    return str(msg_obj.get("reasoning_content") or msg_obj.get("reasoning") or raw or "")
+
+
+def _chat_completion_content(data: dict[str, Any]) -> str:
     choices = data.get("choices") or []
-    content = ""
     if choices and isinstance(choices[0], dict):
         msg_obj = choices[0].get("message") or {}
-        content = msg_obj.get("content") or msg_obj.get("reasoning_content") or ""
-    return {"content": content, "model": data.get("model", model), "raw": data}
+        return _extract_choice_content(msg_obj)
+    return ""
 
 
 def list_remote_models(config: dict[str, Any] | None = None, timeout: int = 15) -> list[str]:
@@ -250,10 +277,15 @@ def test_connection(config: dict[str, Any] | None = None) -> dict[str, Any]:
             "provider": cfg.get("provider"),
             "error": f"Missing required fields: {', '.join(cfg.get('missing', []))}",
         }
+    test_cfg = (
+        {**cfg, "reasoning_effort": "none"}
+        if (cfg.get("is_local") and not cfg.get("reasoning_effort") and cfg.get("api_style", "openai") != "anthropic")
+        else cfg
+    )
     try:
         res = chat_completion(
             [{"role": "user", "content": "Reply with OK."}],
-            config=cfg,
+            config=test_cfg,
             temperature=0.0,
             max_tokens=16,
             timeout=20,
@@ -389,16 +421,28 @@ def stream_chat_completion(
             on_chunk(piece)
 
     in_think = False
+    tag_buf = ""
+
+    def _split_partial_tag(text: str, tag: str) -> tuple[str, str]:
+        max_k = min(len(text), len(tag) - 1)
+        for k in range(max_k, 0, -1):
+            if text.endswith(tag[:k]):
+                return text[:-k], text[-k:]
+        return text, ""
 
     def _route_content(piece: str) -> None:
-        """Divert inline ``<think>...</think>`` blocks (Qwen3/DeepSeek/Hermes templates) to ``reasoning``."""
-        nonlocal in_think
-        rest = piece
+        """Divert inline ``<think>...</think>`` blocks (even split across SSE chunks) to ``reasoning``."""
+        nonlocal in_think, tag_buf
+        rest = tag_buf + piece
+        tag_buf = ""
         while rest:
             if in_think:
                 end = rest.find("</think>")
                 if end < 0:
-                    reasoning.append(rest)
+                    head, tail = _split_partial_tag(rest, "</think>")
+                    if head:
+                        reasoning.append(head)
+                    tag_buf = tail
                     return
                 reasoning.append(rest[:end])
                 rest = rest[end + len("</think>"):]
@@ -408,14 +452,27 @@ def stream_chat_completion(
                 continue
             start = rest.find("<think>")
             if start < 0:
-                if chunks or rest.strip():
-                    _emit(rest)
+                head, tail = _split_partial_tag(rest, "<think>")
+                if head and (chunks or head.strip()):
+                    _emit(head)
+                tag_buf = tail
                 return
             before = rest[:start]
             if chunks or before.strip():
                 _emit(before)
             rest = rest[start + len("<think>"):]
             in_think = True
+
+    def _flush_tag_buf() -> None:
+        nonlocal tag_buf
+        if not tag_buf:
+            return
+        leftover = tag_buf
+        tag_buf = ""
+        if in_think:
+            reasoning.append(leftover)
+        elif chunks or leftover.strip():
+            _emit(leftover)
 
     is_local = bool(cfg.get("is_local"))
     disable_thinking_kwargs = False
@@ -431,6 +488,7 @@ def stream_chat_completion(
         if not chunks:
             reasoning.clear()
             in_think = False
+            tag_buf = ""
             finish_reason = ""
         try:
             if api_style == "anthropic":
@@ -483,9 +541,7 @@ def stream_chat_completion(
                             err_obj = data.get("error")
                             err_msg = err_obj.get("message") if isinstance(err_obj, dict) and err_obj.get("message") else str(err_obj)
                             raise RuntimeError(err_msg)
-                        choices = data.get("choices") or []
-                        msg_obj = (choices[0].get("message") or {}) if choices and isinstance(choices[0], dict) else {}
-                        content = msg_obj.get("content") or msg_obj.get("reasoning_content") or ""
+                        content = _chat_completion_content(data)
                         if content:
                             _emit(content)
                             return content
@@ -504,6 +560,7 @@ def stream_chat_completion(
                                     reasoning.append(str(delta_obj.get("reasoning_content") or delta_obj.get("reasoning")))
                                 if choices[0].get("finish_reason"):
                                     finish_reason = str(choices[0]["finish_reason"]).lower()
+                        _flush_tag_buf()
                 if (
                     not chunks
                     and reasoning
@@ -523,6 +580,7 @@ def stream_chat_completion(
         except UnrecoverableContextError:
             raise
         except Exception as exc:
+            _flush_tag_buf()
             if not chunks:
                 status, err_text = extract_error_text_and_status(exc)
                 overflow = parse_context_overflow(err_text, status, allow_ok_status=True)
@@ -565,7 +623,8 @@ def stream_chat_completion(
             on_chunk(text)
         return text
 
-    res = chat_completion(cur_messages, config=cfg, temperature=temperature, max_tokens=cur_max, timeout=timeout)
+    fallback_cfg = {**cfg, "reasoning_effort": cur_effort}
+    res = chat_completion(cur_messages, config=fallback_cfg, temperature=temperature, max_tokens=cur_max, timeout=timeout)
     text = res.get("content", "")
     if text and on_chunk:
         _emit_note_once()

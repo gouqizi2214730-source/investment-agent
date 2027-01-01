@@ -73,8 +73,9 @@ def build_central_bank_analysis_report(cb_data: dict[str, Any] | None = None) ->
     jgb10 = (m.get("BOJ_JGB_10Y") or {}).get("value")
 
     if effr is not None and hibor_1m is not None:
+        hibor_on_s = f"{hibor_on}%" if hibor_on is not None else "—"
         lines.append(
-            f"- **美港短端政策利差 (Fed EFFR - 1M HIBOR)**: **{float(effr) - float(hibor_1m):+.2f} 个百分点** (EFFR={effr}%, 1M HIBOR={hibor_1m}%, 隔夜 HIBOR={hibor_on}%)"
+            f"- **美港短端政策利差 (Fed EFFR - 1M HIBOR)**: **{float(effr) - float(hibor_1m):+.2f} 个百分点** (EFFR={effr}%, 1M HIBOR={hibor_1m}%, 隔夜 HIBOR={hibor_on_s})"
         )
     if usdhkd is not None and aggr_bal is not None:
         band_pos = round((float(usdhkd) - 7.75) / (7.85 - 7.75) * 100, 1)
@@ -82,9 +83,9 @@ def build_central_bank_analysis_report(cb_data: dict[str, Any] | None = None) ->
             f"- **港元联系汇率兑换保证区间位置 (7.75~7.85)**: 当前 USD/HKD=**{usdhkd}** (处于弱方兑换保证区间 **{band_pos}%** 分位)，香港银行体系总结余=**{aggr_bal:,.0f} 百万港元**"
         )
     if effr is not None and boj_rate is not None:
-        spread_10y = (float(ust10) - float(jgb10)) if (ust10 is not None and jgb10 is not None) else 0.0
+        spread_10y_s = f"{float(ust10) - float(jgb10):+.2f} 个百分点" if (ust10 is not None and jgb10 is not None) else "—"
         lines.append(
-            f"- **美日政策利差 (Fed EFFR - BOJ Call Rate)**: **{float(effr) - float(boj_rate):+.2f} 个百分点** | **10Y 美日国债利差 (UST 10Y - JGB 10Y)**: **{spread_10y:+.2f} 个百分点**"
+            f"- **美日政策利差 (Fed EFFR - BOJ Call Rate)**: **{float(effr) - float(boj_rate):+.2f} 个百分点** | **10Y 美日国债利差 (UST 10Y - JGB 10Y)**: **{spread_10y_s}**"
         )
     if effr is not None and ecb_dfr is not None:
         lines.append(f"- **美欧政策利差 (Fed EFFR - ECB DFR)**: **{float(effr) - float(ecb_dfr):+.2f} 个百分点**")

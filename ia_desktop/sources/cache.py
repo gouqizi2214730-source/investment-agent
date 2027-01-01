@@ -61,6 +61,7 @@ def sync_central_banks_to_daily_channels(payload: dict[str, Any]) -> None:
                     jp_series[key] = {"dates": s_dates, "values": s_vals}
         japan_doc = {
             "date": today_ymd,
+            "_desktop_cb_seed": True,
             "data": jp_data,
             "observations": jp_obs,
             "series": jp_series,

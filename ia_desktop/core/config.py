@@ -194,12 +194,6 @@ def save_data_source_config(new_cfg: dict[str, Any]) -> dict[str, Any]:
     elif "CUSTOM_SOURCE_URL" in new_cfg and "CUSTOM_DATA_ENDPOINT" not in new_cfg:
         cfg["CUSTOM_DATA_ENDPOINT"] = ""
 
-    for hook in _ON_CONFIG_SAVED_HOOKS:
-        try:
-            hook()
-        except Exception:
-            pass
-
     atomic_write_json(CONFIG_FILE, cfg)
     dotenv_payload = _merge_llm_env_for_dotenv(cfg)
     for target in _env_write_paths():
@@ -214,6 +208,12 @@ def save_data_source_config(new_cfg: dict[str, Any]) -> dict[str, Any]:
                 os.environ[k] = v
             elif k in _CLEARABLE_KEYS or k in _PROXY_KEYS:
                 os.environ.pop(k, None)
+
+    for hook in _ON_CONFIG_SAVED_HOOKS:
+        try:
+            hook()
+        except Exception:
+            pass
     return cfg
 
 

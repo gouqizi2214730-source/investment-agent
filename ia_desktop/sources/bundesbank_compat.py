@@ -23,7 +23,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
-from typing import Any, Callable
+from typing import Callable
 
 DEFAULT_BBK_SDMX_BASE: str = "https://api.statistiken.bundesbank.de/rest/data"
 _SDMX_CSV_ACCEPT: str = "application/vnd.sdmx.data+csv;version=1.0.0"
@@ -167,7 +167,7 @@ def parse_bundesbank_sdmx_csv(raw_text: str, *, legacy_code: str = "") -> tuple[
 
 def _default_sdmx_text_fetcher(sdmx_url: str) -> str:
     import requests
-    from ia_desktop.net.proxy import requests_session_candidates
+    from ia_desktop.net.proxy import ca_bundle_verify, requests_session_candidates
 
     headers = {
         "User-Agent": "Mozilla/5.0 InvestmentAgent/2.0",
@@ -175,10 +175,11 @@ def _default_sdmx_text_fetcher(sdmx_url: str) -> str:
         "Connection": "close",
     }
     last_exc: Exception | None = None
-    candidates = requests_session_candidates(sdmx_url)
-    for _label, trust_env, proxies in candidates[:2]:
+    for _label, trust_env, proxies in requests_session_candidates(sdmx_url, reload_global_proxy=True):
         sess = requests.Session()
         sess.trust_env = trust_env
+        if not trust_env:
+            sess.verify = ca_bundle_verify()
         try:
             resp = sess.get(sdmx_url, headers=headers, proxies=proxies, timeout=_BBK_TIMEOUT_SEC)
             resp.raise_for_status()

@@ -1,6 +1,8 @@
 """Reusable PySide6 desktop widgets: dual-axis TrendChartWidget, KPI card, and styled table."""
 from __future__ import annotations
 
+import math
+
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
@@ -12,6 +14,24 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+
+def _clean_series(labels: list, values: list) -> tuple[list[str], list[float]]:
+    clean_l: list[str] = []
+    clean_v: list[float] = []
+    lbls = list(labels or [])
+    for idx, v in enumerate(values or []):
+        if v is None:
+            continue
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(fv):
+            continue
+        clean_v.append(fv)
+        clean_l.append(str(lbls[idx]) if idx < len(lbls) else "")
+    return clean_l, clean_v
 
 
 class TrendChartWidget(QWidget):
@@ -32,13 +52,12 @@ class TrendChartWidget(QWidget):
 
     def set_data(self, title: str, labels: list, values: list) -> None:
         self.title = title
-        self.labels = labels or []
-        self.series = [float(v) for v in (values or []) if v is not None]
+        self.labels, self.series = _clean_series(labels, values)
+        self._hover_idx = -1
         self.update()
 
     def set_secondary_series(self, dates, values, label: str = "", unit: str = "") -> None:
-        self.sec_labels = dates or []
-        self.sec_series = [float(v) for v in (values or []) if v is not None]
+        self.sec_labels, self.sec_series = _clean_series(dates, values)
         self.sec_label = label or ""
         self.sec_unit = unit or ""
         self.update()
@@ -135,15 +154,19 @@ class TrendChartWidget(QWidget):
             painter.drawLine(pad_l, int(hp.y()), w - pad_r, int(hp.y()))
             dt = str(self.labels[self._hover_idx]) if self._hover_idx < len(self.labels) else ""
             tip = f"{dt} | 主: {self.series[self._hover_idx]:.2f}"
-            if self._hover_idx < len(self.sec_series):
-                tip += f" | 副: {self.sec_series[self._hover_idx]:.2f}{self.sec_unit}"
-            bx = min(max(pad_l, int(hp.x()) + 8), max(pad_l, w - 210))
+            if len(self.sec_series) >= 2:
+                sec_idx = round(self._hover_idx * (len(self.sec_series) - 1) / max(1, len(self.series) - 1))
+                sec_idx = max(0, min(len(self.sec_series) - 1, sec_idx))
+                tip += f" | 副: {self.sec_series[sec_idx]:.2f}{self.sec_unit}"
+            tip_font = QFont("Microsoft YaHei UI", 8)
+            painter.setFont(tip_font)
+            box_w = max(140, painter.fontMetrics().horizontalAdvance(tip) + 14)
+            bx = min(max(pad_l, int(hp.x()) + 8), max(pad_l, w - box_w - 6))
             by = max(pad_t, int(hp.y()) - 26)
             painter.setBrush(QBrush(QColor("#0F172A")))
             painter.setPen(QPen(QColor("#38BDF8"), 1))
-            painter.drawRoundedRect(bx, by, 200, 22, 4, 4)
+            painter.drawRoundedRect(bx, by, box_w, 22, 4, 4)
             painter.setPen(QColor("#F8FAFC"))
-            painter.setFont(QFont("Microsoft YaHei UI", 8))
             painter.drawText(bx + 6, by + 15, tip)
 
 

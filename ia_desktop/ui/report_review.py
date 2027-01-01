@@ -152,20 +152,57 @@ def _format_inline_md(
             f"<span style='background:{bg};color:{fg};padding:1px 6px;border-radius:4px;font-weight:bold;font-size:90%;'>{tag}</span>",
         )
 
-    # Highlight fail tokens first, then warn tokens, then verified numeric anchors
+    # Highlight fail tokens, warn tokens, and verified anchors ONLY inside text nodes (never inside HTML tags/attrs)
     f_fg, f_bg = ("#991B1B", "#FEE2E2") if for_print else ("#FECDD3", "#881337")
     w_fg, w_bg = ("#92400E", "#FEF3C7") if for_print else ("#FDE68A", "#78350F")
     v_fg, v_bg = ("#065F46", "#D1FAE5") if for_print else ("#A7F3D0", "#064E3B")
 
+    def _transform_text_nodes(html_str: str, fn: Any) -> str:
+        parts = re.split(r"(<[^>]+>)", html_str)
+        for idx in range(0, len(parts), 2):
+            if parts[idx]:
+                parts[idx] = fn(parts[idx])
+        return "".join(parts)
+
     for tok in fail_tokens:
         et = _html.escape(tok)
-        if len(et) >= 2 and et in s:
-            s = s.replace(et, f"<span style='background:{f_bg};color:{f_fg};padding:1px 4px;border-radius:3px;font-weight:bold;' title='Gate B 偏差/错误'>{et}</span>", 1)
+        if len(et) >= 2:
+            done_f = False
+
+            def _rep_fail(seg: str, _et: str = et) -> str:
+                nonlocal done_f
+                if done_f or _et not in seg:
+                    return seg
+                done_f = True
+                return seg.replace(
+                    _et,
+                    f"<span style='background:{f_bg};color:{f_fg};padding:1px 4px;border-radius:3px;font-weight:bold;' title='Gate B 偏差/错误'>{_et}</span>",
+                    1,
+                )
+
+            s = _transform_text_nodes(s, _rep_fail)
+
     for tok in warn_tokens:
         et = _html.escape(tok)
-        if len(et) >= 3 and et in s:
-            s = s.replace(et, f"<span style='background:{w_bg};color:{w_fg};padding:1px 4px;border-radius:3px;' title='Gate B 待复核/口径提示'>{et}</span>", 1)
+        if len(et) >= 3:
+            done_w = False
+
+            def _rep_warn(seg: str, _et: str = et) -> str:
+                nonlocal done_w
+                if done_w or _et not in seg:
+                    return seg
+                done_w = True
+                return seg.replace(
+                    _et,
+                    f"<span style='background:{w_bg};color:{w_fg};padding:1px 4px;border-radius:3px;' title='Gate B 待复核/口径提示'>{_et}</span>",
+                    1,
+                )
+
+            s = _transform_text_nodes(s, _rep_warn)
+
     if verified_set:
+        _num_re = re.compile(r"(?<![A-Za-z0-9_#-])(?:[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?)")
+
         def _hl_num(m: re.Match[str]) -> str:
             raw_n = m.group(0)
             clean_n = raw_n.replace(",", "")
@@ -173,7 +210,7 @@ def _format_inline_md(
                 return f"<span style='background:{v_bg};color:{v_fg};padding:0 4px;border-radius:3px;' title='Gate B 已核验锚点'>{raw_n}</span>"
             return raw_n
 
-        s = re.sub(r"(?<![A-Za-z0-9_#-])[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?", _hl_num, s)
+        s = _transform_text_nodes(s, lambda seg: _num_re.sub(_hl_num, seg))
     return s
 
 
@@ -252,7 +289,7 @@ def render_annotated_report_html(
                     tbl_rows.append(cells)
                 i += 1
             if tbl_rows:
-                t_html = [f"<table style='border-collapse:collapse;width:100%;margin:10px 0;font-size:13px;'>"]
+                t_html = ["<table style='border-collapse:collapse;width:100%;margin:10px 0;font-size:13px;'>"]
                 for r_idx, row in enumerate(tbl_rows):
                     tag = "th" if r_idx == 0 else "td"
                     bg = f"background:{tbl_hdr};" if r_idx == 0 else ""

@@ -429,10 +429,11 @@ class SourcesPage(QWidget):
                 self.tbl_endpoints.setItem(r_idx, 4, c4)
                 self._refresh_row_status_cell(r_idx, ep_id)
 
+                ep_name = str(row.get("name", ep_id))
                 btn_row = QPushButton("⚡ 测试")
                 btn_row.setFixedHeight(24)
                 btn_row.clicked.connect(
-                    lambda _=False, eid=ep_id, ename=str(row.get("name", ep_id)): self._test_endpoint_by_id(eid, ename)
+                    lambda _=False, eid=ep_id, ename=ep_name: self._test_endpoint_by_id(eid, ename)
                 )
                 self.tbl_endpoints.setCellWidget(r_idx, 5, btn_row)
         finally:
@@ -690,8 +691,9 @@ class SourcesPage(QWidget):
         cancel_ev = self.ctx.new_cancel_event()
 
         def _job() -> str:
-            cmd_timeout = 900.0 if any("china_market_collector" in str(a) for a in cmd) else 180.0
-            res = run_subprocess(cmd, timeout=cmd_timeout, cancel_event=cancel_ev)
+            is_china = any("china_market_collector" in str(a) for a in cmd)
+            cmd_timeout = 900.0 if is_china else 180.0
+            res = run_subprocess(cmd, timeout=cmd_timeout, domestic_only=is_china, cancel_event=cancel_ev)
             formatted = format_cli_output(res.output)
             return f"[Exit Code: {res.returncode} | 耗时 {res.elapsed_sec:.1f}s]\n{formatted}".strip()
 

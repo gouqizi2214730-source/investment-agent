@@ -85,14 +85,17 @@ def test_data_source(source_id: str) -> dict[str, Any]:
         return {"id": source_id, "ok": False, "status": code, "message": body}
 
     if source_id == "imf":
+        from datetime import datetime as _dt
+
         imf_url = get_endpoint("IMF_BASE_URL")
         ok, code, body, ms = transport._http_get_text(imf_url, timeout=16.0)
         if ok:
             try:
+                cur_yr = str(_dt.now().year)
                 imf_vals = json.loads(body).get("values", {}).get("NGDP_RPCH", {})
-                us_26 = imf_vals.get("USA", {}).get("2026", "—")
-                cn_26 = imf_vals.get("CHN", {}).get("2026", "—")
-                return {"id": source_id, "ok": True, "status": 200, "message": f"OK (200, {ms}ms) — IMF WEO 2026 GDP 增速预测: 美国 {us_26}% / 中国 {cn_26}%"}
+                us_v = imf_vals.get("USA", {}).get(cur_yr, "—")
+                cn_v = imf_vals.get("CHN", {}).get(cur_yr, "—")
+                return {"id": source_id, "ok": True, "status": 200, "message": f"OK (200, {ms}ms) — IMF WEO {cur_yr} GDP 增速预测: 美国 {us_v}% / 中国 {cn_v}%"}
             except Exception:
                 return {"id": source_id, "ok": True, "status": 200, "message": f"OK (200, {ms}ms)"}
         return {"id": source_id, "ok": False, "status": code, "message": body}
@@ -105,13 +108,15 @@ def test_data_source(source_id: str) -> dict[str, Any]:
         return {"id": source_id, "ok": False, "status": code, "message": body}
 
     if source_id == "fred":
+        from datetime import datetime as _dt
+
         key = cfg.get("FRED_API_KEY", "").strip()
         if key:
             url = f"{cfg.get('FRED_BASE_URL', 'https://api.stlouisfed.org/fred').rstrip('/')}/series?series_id=DGS10&api_key={urllib.parse.quote(key)}&file_type=json"
             ok, code, msg = transport.probe_http(url)
             if ok:
                 return {"id": source_id, "ok": True, "status": code, "message": f"{msg} — FRED API Key 验证通过"}
-        ok, code, body, ms = transport._http_get_text(fred_csv_url("DFF", "2025-01-01"), timeout=14.0)
+        ok, code, body, ms = transport._http_get_text(fred_csv_url("DFF", f"{_dt.now().year - 1}-01-01"), timeout=14.0)
         if ok:
             pts = parse_fred_csv(body, max_points=5)
             if pts:
@@ -197,12 +202,15 @@ def test_data_source(source_id: str) -> dict[str, Any]:
 
             sess = requests.Session()
             sess.trust_env = False
-            resp = sess.post(
-                "https://api.tushare.pro",
-                json={"api_name": "trade_cal", "token": tok, "params": {"exchange": "SSE", "start_date": "20260101", "end_date": "20260105"}, "fields": "cal_date"},
-                timeout=12.0,
-            )
-            data = resp.json()
+            try:
+                resp = sess.post(
+                    "https://api.tushare.pro",
+                    json={"api_name": "trade_cal", "token": tok, "params": {"exchange": "SSE", "start_date": "20260101", "end_date": "20260105"}, "fields": "cal_date"},
+                    timeout=12.0,
+                )
+                data = resp.json()
+            finally:
+                sess.close()
             if data.get("code") == 0:
                 return {"id": source_id, "ok": True, "status": 200, "message": "OK (200) — Tushare Pro Token 校验通过"}
             err_msg = str(data.get("msg") or f"code={data.get('code')}")

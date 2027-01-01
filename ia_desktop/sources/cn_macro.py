@@ -291,7 +291,7 @@ def fetch_pboc_shrzgm_rows(*, text_fetcher: Callable[[str], str] | None = None) 
             rows = parse_pboc_shrzgm_htm_table(fetch(_resolve_pboc_url(htm_href)))
             for r in rows:
                 merged[r["date"]] = r
-            if merged:
+            if len(merged) >= 6:
                 break
         except Exception:
             continue

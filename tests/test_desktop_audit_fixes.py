@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -510,5 +511,270 @@ class GuiAndWorkflowStaticAuditTests(unittest.TestCase):
         self.assertIn("if: steps.changes.outputs.skip != 'true'", wf)
 
 
+class FullCodebaseAuditRegressionTests(unittest.TestCase):
+    def test_report_review_highlighting_never_corrupts_html_tags(self):
+        from ia_desktop.ui.report_review import render_annotated_report_html
+
+        md = "# 测试周报\n\n核心指标 SPX 报 4，3 年均值 90，通胀 2.77%。\n"
+        val = {
+            "grade": "WARN",
+            "verified_tokens": ["4", "3", "90", "2.77"],
+            "warn_tokens": ["3"],
+            "fail_tokens": ["4"],
+            "issues": [],
+        }
+        html_out = render_annotated_report_html(md, val, for_print=False)
+        # CSS attributes inside <span style=...> must remain intact and never contain nested <span
+        self.assertNotIn("padding:1px <span", html_out)
+        self.assertNotIn("padding:0 <span", html_out)
+        self.assertNotIn("border-radius:<span", html_out)
+        self.assertNotIn("font-size:<span", html_out)
+        self.assertIn(">2.77</span>", html_out)
+        self.assertIn("#064E3B", html_out)
+
+    def test_pipeline_four_pack_checks_weekly_dir_and_rejects_cb_seed_freshness(self):
+        from ia_desktop.sources.pipeline import is_collector_fresh_today, is_research_four_pack_ready
+
+        ymd = "20270101"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            daily = base / "data" / "daily"
+            weekly = base / "data" / "weekly"
+            daily.mkdir(parents=True)
+            weekly.mkdir(parents=True)
+
+            # Seeded japan_YYYYMMDD.json must NOT count as fresh collector output
+            seed_jp = daily / f"japan_{ymd}.json"
+            seed_jp.write_text(
+                json.dumps({"_desktop_cb_seed": True, "data": {"JGB_10Y": {"value": 2.77, "history": [2.7, 2.75, 2.77]}}}),
+                encoding="utf-8",
+            )
+            fresh, _ = is_collector_fresh_today(base, "japan_rate_collector.py", ymd=ymd)
+            self.assertFalse(fresh)
+
+            # Real collector output (>= 64 bytes, no seed flag) counts as fresh
+            seed_jp.write_text(
+                json.dumps({"data": {"JGB_10Y": {"value": 2.77, "history": [2.65, 2.70, 2.75, 2.77], "source": "mof"}}}),
+                encoding="utf-8",
+            )
+            fresh2, fname = is_collector_fresh_today(base, "japan_rate_collector.py", ymd=ymd)
+            self.assertTrue(fresh2)
+            self.assertEqual(fname, f"japan_{ymd}.json")
+
+            # Four-pack with data_pack in data/weekly/ (real upstream output dir) must be recognized
+            payload = json.dumps({"ok": True, "padding": "x" * 64})
+            (daily / f"anchors_{ymd}.json").write_text(payload, encoding="utf-8")
+            (daily / f"anchors_{ymd}.meta.json").write_text(payload, encoding="utf-8")
+            (daily / f"scorecard_{ymd}.json").write_text(payload, encoding="utf-8")
+            (daily / f"research_snapshot_{ymd}.json").write_text(payload, encoding="utf-8")
+            (weekly / f"data_pack_{ymd}.md").write_text("# Weekly Data Pack\n" + "a" * 64, encoding="utf-8")
+
+            fake_rp = types.SimpleNamespace(
+                select_snapshot=lambda _y, _d: ({"snapshot_id": "snap1"}, str(daily / f"research_snapshot_{ymd}.json")),
+                gate_status=lambda _s: ("PASS", "ok"),
+                verify_anchor_batch=lambda *_a, **_k: (True, "ok"),
+            )
+            with mock.patch.dict(sys.modules, {"research_provenance": fake_rp}):
+                self.assertTrue(is_research_four_pack_ready(base, ymd))
+
+    def test_config_hooks_run_after_save_and_env_file_strips_newlines(self):
+        from ia_desktop.core import config as cfg_mod
+        from ia_desktop.core.storage import write_env_file
+
+        seen_in_hook: dict[str, str] = {}
+
+        def _hook() -> None:
+            seen_in_hook["env"] = os.environ.get("FRED_API_KEY", "")
+            seen_in_hook["file"] = cfg_mod.load_data_source_config().get("FRED_API_KEY", "")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            orig_base, orig_user, orig_cfg = cfg_mod.BASE_DIR, cfg_mod.USER_DATA_DIR, cfg_mod.CONFIG_FILE
+            orig_hooks = list(cfg_mod._ON_CONFIG_SAVED_HOOKS)
+            orig_fred = os.environ.get("FRED_API_KEY")
+            try:
+                cfg_mod.BASE_DIR = root / "b"
+                cfg_mod.USER_DATA_DIR = root / "u"
+                cfg_mod.CONFIG_FILE = cfg_mod.USER_DATA_DIR / "data_sources_config.json"
+                cfg_mod._ON_CONFIG_SAVED_HOOKS[:] = [_hook]
+
+                cfg_mod.save_data_source_config({"FRED_API_KEY": "fresh_key_123"})
+                self.assertEqual(seen_in_hook.get("env"), "fresh_key_123")
+                self.assertEqual(seen_in_hook.get("file"), "fresh_key_123")
+
+                env_path = root / ".env"
+                write_env_file(env_path, {"SAFE_KEY": "val1\nINJECTED=evil\r\n"})
+                lines = [ln for ln in env_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                self.assertEqual(len(lines), 1)
+                self.assertTrue(lines[0].startswith("SAFE_KEY="))
+                self.assertNotIn("\n", lines[0])
+            finally:
+                cfg_mod.BASE_DIR, cfg_mod.USER_DATA_DIR, cfg_mod.CONFIG_FILE = orig_base, orig_user, orig_cfg
+                cfg_mod._ON_CONFIG_SAVED_HOOKS[:] = orig_hooks
+                if orig_fred is None:
+                    os.environ.pop("FRED_API_KEY", None)
+                else:
+                    os.environ["FRED_API_KEY"] = orig_fred
+
+    def test_unedited_technical_notes_template_detection(self):
+        from ia_desktop.core.compat import _is_unedited_technical_notes_template
+
+        tpl_path = ROOT / "config" / "technical_notes.md"
+        if tpl_path.is_file():
+            self.assertTrue(_is_unedited_technical_notes_template(tpl_path.read_text(encoding="utf-8")))
+        real_notes = "# 技术面笔记\n## 美股\n### SPX\n- 当前位置：7265 附近，站稳 50 日均线。\n"
+        self.assertFalse(_is_unedited_technical_notes_template(real_notes))
+
+    def test_llm_stream_strips_split_think_tags_and_chat_completion_strips_think(self):
+        from ia_desktop.llm import client as llm_client
+
+        class _FakeStreamResp:
+            status_code = 200
+            headers = {"content-type": "text/event-stream"}
+            encoding = "ISO-8859-1"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_lines(self, decode_unicode=True):
+                chunks = [
+                    "<thi",
+                    "nk>internal English thought</th",
+                    "ink>\n\n核心结论：维持中性。",
+                ]
+                for c in chunks:
+                    yield f"data: {json.dumps({'choices': [{'delta': {'content': c}}]})}"
+                yield "data: [DONE]"
+
+        cfg = {
+            "provider": "lmstudio",
+            "base_url": "http://127.0.0.1:1234/v1",
+            "model": "qwen-test",
+            "api_key": "lm-studio",
+            "api_style": "openai",
+            "is_local": True,
+            "complete": True,
+            "missing": [],
+            "reasoning_effort": "none",
+        }
+        emitted: list[str] = []
+        with mock.patch.object(llm_client, "_http_stream", return_value=_FakeStreamResp()):
+            out = llm_client.stream_chat_completion("hello", config=cfg, on_chunk=emitted.append)
+
+        self.assertEqual(out, "核心结论：维持中性。")
+        self.assertEqual("".join(emitted), "核心结论：维持中性。")
+        self.assertEqual(llm_client._strip_think_tags("<think>abc</think>\n真实回答"), "真实回答")
+
+    def test_webhook_detects_telegram_and_feishu_json_errors(self):
+        from ia_desktop.notify.webhook import send_webhook_notification
+
+        res_tg = send_webhook_notification(
+            "标题",
+            "正文",
+            cfg={"webhook_url": "https://api.telegram.org/botXXX/sendMessage", "channel": "telegram", "telegram_chat_id": "123"},
+            poster=lambda _u, _p: (200, '{"ok": false, "description": "chat not found"}'),
+        )
+        self.assertFalse(res_tg["ok"])
+        self.assertIn("chat not found", res_tg["message"])
+
+        res_fs = send_webhook_notification(
+            "标题",
+            "正文",
+            cfg={"webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/abc", "channel": "feishu"},
+            poster=lambda _u, _p: (200, '{"code" : 19001, "msg": "sign mismatch"}'),
+        )
+        self.assertFalse(res_fs["ok"])
+
+        res_ok = send_webhook_notification(
+            "标题",
+            "正文",
+            cfg={"webhook_url": "https://api.telegram.org/botXXX/sendMessage", "channel": "telegram", "telegram_chat_id": "123"},
+            poster=lambda _u, _p: (200, '{"ok": true, "result": {}}'),
+        )
+        self.assertTrue(res_ok["ok"])
+
+    def test_central_bank_analysis_missing_metrics_render_em_dash(self):
+        from ia_desktop.sources.analysis import build_central_bank_analysis_report
+        from ia_desktop.ui.pages.analysis_page import format_central_bank_report
+
+        payload = {
+            "updated_at": "2027-01-01 09:00:00",
+            "banks": {},
+            "metrics": [
+                {"id": "FED_EFFR", "value": 3.88, "unit": "%", "date": "2026-12-31"},
+                {"id": "HKMA_HIBOR_1M", "value": 3.50, "unit": "%", "date": "2026-12-31"},
+                {"id": "BOJ_CALL_RATE", "value": 1.23, "unit": "%", "date": "2026-12-31"},
+            ],
+            "metrics_by_id": {
+                "FED_EFFR": {"id": "FED_EFFR", "value": 3.88, "unit": "%", "date": "2026-12-31"},
+                "HKMA_HIBOR_1M": {"id": "HKMA_HIBOR_1M", "value": 3.50, "unit": "%", "date": "2026-12-31"},
+                "BOJ_CALL_RATE": {"id": "BOJ_CALL_RATE", "value": 1.23, "unit": "%", "date": "2026-12-31"},
+            },
+        }
+        rep = build_central_bank_analysis_report(payload)
+        self.assertNotIn("None%", rep)
+        self.assertNotIn("+0.00 个百分点", rep)
+        self.assertIn("10Y 美日国债利差 (UST 10Y - JGB 10Y)**: **—**", rep)
+        ledger = format_central_bank_report(payload)
+        self.assertNotIn("None%", ledger)
+        self.assertIn("隔夜 HIBOR=—", ledger)
+
+    def test_ecb_hicp_upgrades_stale_eurostat_and_hkma_tolerates_malformed_cells(self):
+        from ia_desktop.sources import central_banks as cb_mod
+
+        stale_eurostat = json.dumps({
+            "dimension": {"time": {"category": {"index": {"2025-11": 0, "2025-12": 1}}}},
+            "value": {"0": 2.1, "1": 2.0},
+        })
+        fresh_ecb_csv = (
+            "KEY,FREQ,TIME_PERIOD,OBS_VALUE\n"
+            "ICP.M.U2.N.000000.4.ANR,M,2026-10,3.5\n"
+            "ICP.M.U2.N.000000.4.ANR,M,2026-11,3.7\n"
+        )
+
+        def _fake_ecb_get(url: str, timeout: float = 16.0):
+            if "eurostat" in url:
+                return True, 200, stale_eurostat, 5
+            if "data-api.ecb.europa.eu" in url or "HICP" in url:
+                return True, 200, fresh_ecb_csv, 5
+            return False, 404, "", 5
+
+        with mock.patch.object(cb_mod.transport, "_http_get_text", side_effect=_fake_ecb_get), mock.patch.object(
+            cb_mod, "fetch_fred_batch", return_value=({}, [])
+        ):
+            res_ecb = cb_mod.fetch_ecb_all(timeout=5.0)
+        hicp = res_ecb["metrics"].get("EUROSTAT_HICP_YOY")
+        self.assertIsNotNone(hicp)
+        self.assertEqual(hicp["date"], "2026-11")
+        self.assertAlmostEqual(hicp["value"], 3.7, places=2)
+
+        hkma_body = json.dumps({
+            "result": {
+                "records": [
+                    {"end_of_day": "2026-12-30", "ir_overnight": "*", "ir_1m": "3.45"},
+                    {"end_of_day": "2026-12-31", "ir_overnight": "4.20", "ir_1m": "3.60"},
+                ]
+            }
+        })
+        with mock.patch.object(cb_mod.transport, "_http_get_text", return_value=(True, 200, hkma_body, 5)):
+            res_hk = cb_mod.fetch_hkma_all(timeout=5.0)
+        self.assertIn("HKMA_HIBOR_ON", res_hk["metrics"])
+        self.assertAlmostEqual(res_hk["metrics"]["HKMA_HIBOR_ON"]["value"], 4.20, places=2)
+
+    def test_trend_chart_filters_non_finite_values(self):
+        from ia_desktop.ui.widgets import _clean_series
+
+        lbls, vals = _clean_series(
+            ["d1", "d2", "d3", "d4", "d5"],
+            [1.0, float("nan"), 2.5, float("inf"), 3.0],
+        )
+        self.assertEqual(vals, [1.0, 2.5, 3.0])
+        self.assertEqual(lbls, ["d1", "d3", "d5"])
+
+
 if __name__ == "__main__":
     unittest.main()
+

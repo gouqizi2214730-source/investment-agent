@@ -966,26 +966,96 @@ def _apply_data_validator_compat(mod: Any) -> None:
     apply_data_validator_compat(mod)
 
 
-def _apply_research_provenance_compat(rp_mod: Any) -> None:
-    orig_write_meta = getattr(rp_mod, "write_meta", None)
-    if not callable(orig_write_meta) or getattr(orig_write_meta, "_ia_dv_main_patched", False):
+def _is_unedited_technical_notes_template(content: str) -> bool:
+    """Return True when ``technical_notes.md`` is still the unedited upstream template with stale 2026-03 SPX=6540 sample."""
+    text = content or ""
+    if not text.strip():
+        return True
+    unfilled = text.count("[你填写]") + text.count("[你的判断]")
+    if unfilled >= 15 and ("最后更新：2026-03-27" in text or "6540 附近" in text):
+        return True
+    return False
+
+
+def _apply_report_generator_tech_notes_compat(main_mod: Any) -> None:
+    orig_load = getattr(main_mod, "load_technical_notes", None)
+    if not callable(orig_load) or getattr(orig_load, "_ia_tech_notes_patched", False):
         return
 
-    def _patched_write_meta(*args: Any, **kwargs: Any) -> Any:
-        res = orig_write_meta(*args, **kwargs)
-        main_mod = sys.modules.get("__main__")
-        if main_mod is not None and "data_validator" in str(getattr(main_mod, "__file__", "")):
-            try:
-                _apply_data_validator_compat(main_mod)
-            except Exception:
-                pass
-        return res
+    def _patched_load_technical_notes() -> str:
+        from ia_desktop.core.paths import USER_DATA_DIR
 
-    setattr(_patched_write_meta, "_ia_dv_main_patched", True)
+        user_notes = USER_DATA_DIR / "technical_notes.md"
+        if user_notes.is_file():
+            try:
+                content = user_notes.read_text(encoding="utf-8", errors="replace")
+                if content.strip() and not _is_unedited_technical_notes_template(content):
+                    if len(content) > 2000:
+                        content = content[:2000] + "\n... [技术面笔记已截断]"
+                    print(f"✅ 已加载用户技术面笔记(升级不覆盖): {user_notes} ({len(content)} 字符)", flush=True)
+                    return content
+            except OSError:
+                pass
+
+        cfg_dir = getattr(main_mod, "CONFIG_DIR", None)
+        if cfg_dir:
+            tpl_path = Path(str(cfg_dir)) / "technical_notes.md"
+            if tpl_path.is_file():
+                try:
+                    raw = tpl_path.read_text(encoding="utf-8", errors="replace")
+                    if _is_unedited_technical_notes_template(raw):
+                        print(
+                            "ℹ️ [tech-notes] 检测到默认技术面模板尚未填写（含 2026-03 过时标普示例 6540），"
+                            f"已自动跳过以免污染当期周报（如需补充技术面，可新建 {user_notes}，升级不覆盖）",
+                            flush=True,
+                        )
+                        return ""
+                except OSError:
+                    pass
+        return orig_load()
+
+    setattr(_patched_load_technical_notes, "_ia_tech_notes_patched", True)
     try:
-        rp_mod.write_meta = _patched_write_meta
+        main_mod.load_technical_notes = _patched_load_technical_notes
     except Exception:
         pass
+
+
+def _apply_research_provenance_compat(rp_mod: Any) -> None:
+    orig_write_meta = getattr(rp_mod, "write_meta", None)
+    if callable(orig_write_meta) and not getattr(orig_write_meta, "_ia_dv_main_patched", False):
+        def _patched_write_meta(*args: Any, **kwargs: Any) -> Any:
+            res = orig_write_meta(*args, **kwargs)
+            main_mod = sys.modules.get("__main__")
+            if main_mod is not None and "data_validator" in str(getattr(main_mod, "__file__", "")):
+                try:
+                    _apply_data_validator_compat(main_mod)
+                except Exception:
+                    pass
+            return res
+
+        setattr(_patched_write_meta, "_ia_dv_main_patched", True)
+        try:
+            rp_mod.write_meta = _patched_write_meta
+        except Exception:
+            pass
+
+    orig_select_snap = getattr(rp_mod, "select_snapshot", None)
+    if callable(orig_select_snap) and not getattr(orig_select_snap, "_ia_rg_notes_patched", False):
+        def _patched_select_snapshot(*args: Any, **kwargs: Any) -> Any:
+            main_mod = sys.modules.get("__main__")
+            if main_mod is not None and "report_generator" in str(getattr(main_mod, "__file__", "")):
+                try:
+                    _apply_report_generator_tech_notes_compat(main_mod)
+                except Exception:
+                    pass
+            return orig_select_snap(*args, **kwargs)
+
+        setattr(_patched_select_snapshot, "_ia_rg_notes_patched", True)
+        try:
+            rp_mod.select_snapshot = _patched_select_snapshot
+        except Exception:
+            pass
 
 
 def patch_akshare_and_tushare_compat() -> None:

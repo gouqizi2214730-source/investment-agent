@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import glob
 import json
-import os
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -451,6 +451,15 @@ def collect_cn_extended_snapshot(
         "pboc_omo": None,
         "errors": {},
     }
+    lock = threading.Lock()
+
+    def _set(key: str, val: Any) -> None:
+        with lock:
+            out[key] = val
+
+    def _set_err(key: str, msg: str) -> None:
+        with lock:
+            out["errors"][key] = msg
 
     def _job_breadth() -> None:
         em_err = ""
@@ -458,7 +467,7 @@ def collect_cn_extended_snapshot(
             u_b = f"{DEFAULT_EM_PUSH2_ULIST}?fltt=2&secids=1.000001,0.399001&fields=f12,f14,f2,f3,f6,f104,f105,f106"
             parsed = parse_market_breadth(get_json(u_b))
             if parsed:
-                out["breadth"] = parsed
+                _set("breadth", parsed)
                 return
         except Exception as exc:
             em_err = f"{type(exc).__name__}: {str(exc)[:80]}"
@@ -466,20 +475,20 @@ def collect_cn_extended_snapshot(
             sqt_b_url = f"{DEFAULT_TENCENT_SQT_BASE}s_sh000001,s_sz399001,bkqtRank_A_sh,bkqtRank_A_sz"
             sqt_b = parse_tencent_market_breadth(get_txt(sqt_b_url))
             if sqt_b:
-                out["breadth"] = sqt_b
+                _set("breadth", sqt_b)
                 return
         except Exception as sqt_exc:
-            out["errors"]["breadth"] = f"em({em_err or 'empty'}); tencent({type(sqt_exc).__name__}: {str(sqt_exc)[:80]})"
+            _set_err("breadth", f"em({em_err or 'empty'}); tencent({type(sqt_exc).__name__}: {str(sqt_exc)[:80]})")
             return
         if em_err:
-            out["errors"]["breadth"] = em_err
+            _set_err("breadth", em_err)
 
     def _job_sectors() -> None:
         try:
             u_s = f"{DEFAULT_EM_PUSH2_ULIST}?fltt=2&secids={','.join(MAJOR_INDUSTRY_SECIDS)}&fields=f12,f14,f2,f3,f6,f62,f184"
-            out["sector_flows"] = parse_sector_flows(get_json(u_s))
+            _set("sector_flows", parse_sector_flows(get_json(u_s)))
         except Exception as exc:
-            out["errors"]["sector_flows"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+            _set_err("sector_flows", f"{type(exc).__name__}: {str(exc)[:120]}")
 
     def _job_etfs() -> None:
         em_err = ""
@@ -487,7 +496,7 @@ def collect_cn_extended_snapshot(
             u_e = f"{DEFAULT_EM_PUSH2_ULIST}?fltt=2&secids={','.join(BROAD_ETF_SECIDS)}&fields=f12,f14,f2,f3,f6,f20,f62"
             parsed = parse_etf_flows(get_json(u_e))
             if parsed:
-                out["etf_flows"] = parsed
+                _set("etf_flows", parsed)
                 return
         except Exception as exc:
             em_err = f"{type(exc).__name__}: {str(exc)[:80]}"
@@ -496,13 +505,13 @@ def collect_cn_extended_snapshot(
             sqt_url = f"{DEFAULT_TENCENT_SQT_BASE}{','.join(BROAD_ETF_SQT_CODES)}"
             sqt_parsed = parse_tencent_etf_quotes(get_txt(sqt_url))
             if sqt_parsed:
-                out["etf_flows"] = sqt_parsed
+                _set("etf_flows", sqt_parsed)
                 return
         except Exception as sqt_exc:
-            out["errors"]["etf_flows"] = f"em({em_err or 'empty'}); tencent({type(sqt_exc).__name__}: {str(sqt_exc)[:80]})"
+            _set_err("etf_flows", f"em({em_err or 'empty'}); tencent({type(sqt_exc).__name__}: {str(sqt_exc)[:80]})")
             return
         if em_err:
-            out["errors"]["etf_flows"] = em_err
+            _set_err("etf_flows", em_err)
 
     def _job_bonds() -> None:
         try:
@@ -513,9 +522,9 @@ def collect_cn_extended_snapshot(
                 page_size=5,
                 base_url=cndc._base_url(cfg),
             )
-            out["bond_spreads"] = parse_treasury_spreads(get_json(u_t))
+            _set("bond_spreads", parse_treasury_spreads(get_json(u_t)))
         except Exception as exc:
-            out["errors"]["bond_spreads"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+            _set_err("bond_spreads", f"{type(exc).__name__}: {str(exc)[:120]}")
 
     def _job_omo() -> None:
         try:
@@ -524,15 +533,15 @@ def collect_cn_extended_snapshot(
                 by_tenor: dict[str, dict[str, Any]] = {}
                 for op in ops:
                     by_tenor[op["tenor"]] = op
-                out["pboc_omo"] = {
+                _set("pboc_omo", {
                     "latest": ops[-1],
                     "latest_7d": by_tenor.get("7D"),
                     "latest_overnight": by_tenor.get("ON"),
                     "recent_count": len(ops),
                     "source": "pboc_pbc_gov_cn",
-                }
+                })
         except Exception as exc:
-            out["errors"]["pboc_omo"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+            _set_err("pboc_omo", f"{type(exc).__name__}: {str(exc)[:120]}")
 
     jobs = (_job_breadth, _job_sectors, _job_etfs, _job_bonds, _job_omo)
     if json_fetcher is None and text_fetcher is None:

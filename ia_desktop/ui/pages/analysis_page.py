@@ -1,7 +1,7 @@
 """Page 1: 15-Step Weekly Pipeline Console, Report Generator, CLI Analytics & AI Streaming."""
 from __future__ import annotations
 
-import html as _html
+import json
 import threading
 import time
 from datetime import datetime
@@ -98,7 +98,8 @@ def format_central_bank_report(payload: dict[str, Any]) -> str:
     ecb_dfr = (by_id.get("ECB_DFR_RATE") or {}).get("value")
     if effr is not None and hibor_1m is not None:
         spread_hk = round(float(effr) - float(hibor_1m), 2)
-        lines.append(f"  • 美港利差 (Fed EFFR - 1M HIBOR): {spread_hk:+.2f} 个百分点 (EFFR={effr}%, 1M HIBOR={hibor_1m}%, 隔夜 HIBOR={hibor_on}%)")
+        hibor_on_s = f"{hibor_on}%" if hibor_on is not None else "—"
+        lines.append(f"  • 美港利差 (Fed EFFR - 1M HIBOR): {spread_hk:+.2f} 个百分点 (EFFR={effr}%, 1M HIBOR={hibor_1m}%, 隔夜 HIBOR={hibor_on_s})")
     if usdhkd is not None and aggr_bal is not None:
         band_pos = round((float(usdhkd) - 7.75) / (7.85 - 7.75) * 100, 1)
         lines.append(f"  • 港元联系汇率区间位置 (7.75~7.85): 当前 USD/HKD={usdhkd} (处于弱方兑换保证区间 {band_pos}% 分位)，香港银行体系总结余={aggr_bal} 百万港元")
@@ -117,6 +118,7 @@ class AnalysisPage(QWidget):
         self.ctx = ctx
         self._active_cancel: threading.Event | None = None
         self._pipeline_running = False
+        self._ai_streaming = False
         self._pipeline_t0 = 0.0
         self._report_paths: list[Path] = []
         self._cur_validation: dict[str, Any] = {}
@@ -430,17 +432,35 @@ class AnalysisPage(QWidget):
                 on_step_update=lambda i, d: self.ctx.signals.pipeline_step_signal.emit(i, d),
                 cancel_event=cancel_ev,
             )
-            return summary.latest_report_path
+            return json.dumps(
+                {
+                    "latest": summary.latest_report_path or "",
+                    "ok": bool(summary.ok),
+                    "cancelled": bool(summary.cancelled),
+                },
+                ensure_ascii=False,
+            )
 
-        def _done(latest_rep: str, err: str | None) -> None:
+        def _done(raw_res: str, err: str | None) -> None:
             self._set_running_ui(False)
             self._active_cancel = None
+            latest_rep, ok, cancelled = "", False, False
+            if raw_res:
+                try:
+                    info = json.loads(raw_res)
+                    if isinstance(info, dict):
+                        latest_rep = str(info.get("latest") or "")
+                        ok = bool(info.get("ok"))
+                        cancelled = bool(info.get("cancelled"))
+                except Exception:
+                    latest_rep = raw_res
+                    ok = not err
             if err:
                 self.pipeline_log.appendPlainText(f"\n❌ 管线异常: {err}")
                 self.lbl_pipe_status.setText(f"管线异常: {err[:120]}")
             self.ctx.refresh_macro()
             self.refresh_weekly_reports(select_path=latest_rep or None)
-            if not err:
+            if not err and ok and not cancelled:
                 self._maybe_push_completion_webhook(latest_rep, ran_report=gen_rep)
 
         self.ctx.run_bg("15步周报管线", _job, _done, cancel_event=cancel_ev)
@@ -471,18 +491,28 @@ class AnalysisPage(QWidget):
             self.ctx.signals.pipeline_log_signal.emit(
                 f"{'✅' if res.returncode == 0 else '⚠️'} 周报生成器结束 (exit={res.returncode}, 耗时 {res.elapsed_sec:.1f}s)"
             )
-            return latest
+            ok = res.returncode == 0 and not res.cancelled and not res.timed_out
+            return json.dumps({"latest": latest or "", "ok": ok}, ensure_ascii=False)
 
-        def _done(latest: str, err: str | None) -> None:
+        def _done(raw_res: str, err: str | None) -> None:
             self._set_running_ui(False)
             self._active_cancel = None
+            latest, ok = "", False
+            if raw_res:
+                try:
+                    info = json.loads(raw_res)
+                    if isinstance(info, dict):
+                        latest = str(info.get("latest") or "")
+                        ok = bool(info.get("ok"))
+                except Exception:
+                    latest = raw_res
+                    ok = not err
             if err:
                 self.pipeline_log.appendPlainText(f"❌ 周报生成异常: {err}")
             self.refresh_weekly_reports(select_path=latest or None)
-            if latest:
+            if not err and ok and latest:
                 self.tabs.setCurrentIndex(2)
-                if not err:
-                    self._maybe_push_completion_webhook(latest, ran_report=True)
+                self._maybe_push_completion_webhook(latest, ran_report=True)
 
         self.ctx.run_bg("生成周报初稿", _job, _done, cancel_event=cancel_ev)
 
@@ -676,6 +706,10 @@ class AnalysisPage(QWidget):
         self.ctx.run_bg(label, _job, _done, cancel_event=cancel_ev)
 
     def _run_ai_stream(self) -> None:
+        if self._ai_streaming:
+            self.ctx.set_status("● AI 流式解读正在进行中，请稍候...", "#38BDF8")
+            return
+        self._ai_streaming = True
         # Capture all Qt widget state on the UI thread BEFORE starting the worker thread!
         self.tabs.setCurrentIndex(1)
         base_text = self.analysis_out.toPlainText().strip()
@@ -735,6 +769,7 @@ class AnalysisPage(QWidget):
             return "llm_providers.stream_chat_completion 不可用"
 
         def _done(_out: str, err: str | None) -> None:
+            self._ai_streaming = False
             if err:
                 self.analysis_out.appendPlainText(f"\n[错误] {err}")
 

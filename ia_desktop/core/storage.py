@@ -98,9 +98,10 @@ def parse_env_file(path: Path) -> dict[str, str]:
 
 def write_env_file(path: Path, values: dict[str, Any]) -> None:
     """Atomically write non-empty scalar values as ``KEY=VALUE`` lines to a dotenv file."""
-    lines = [
-        f"{k}={v}"
-        for k, v in values.items()
-        if isinstance(v, (str, int, float)) and not isinstance(v, bool) and str(v) != ""
-    ]
-    atomic_write_text(path, "\n".join(lines) + "\n", encoding="utf-8")
+    lines: list[str] = []
+    for k, v in values.items():
+        if isinstance(v, (str, int, float)) and not isinstance(v, bool):
+            cleaned = str(v).replace("\r", "").replace("\n", "").strip()
+            if cleaned:
+                lines.append(f"{k}={cleaned}")
+    atomic_write_text(path, "\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")

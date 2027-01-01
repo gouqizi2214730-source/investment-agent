@@ -108,6 +108,7 @@ def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
                 ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                 capture_output=True,
                 timeout=8,
+                check=False,
                 creationflags=NO_WINDOW,
             )
         else:
