@@ -434,8 +434,7 @@ def fetch_from_ths_public(
     start_year = int(start_ymd[:4])
     end_year = int(end_ymd[:4])
     years = list(range(end_year, start_year - 1, -1))
-    if max_years is not None and max_years > 0:
-        years = years[:max_years]
+    year_limit = max_years if (max_years is not None and max_years > 0) else None
 
     cookie = _build_ths_cookie_header()
     headers: dict[str, str] = {
@@ -452,13 +451,14 @@ def fetch_from_ths_public(
         candidate_bases.append(base_url[:-8] + "/v6/line")
 
     all_rows: list[dict[str, Any]] = []
+    fetched_years = 0
     active_base = candidate_bases[0]
     sess = _direct_requests_session()
     try:
         for idx, yr in enumerate(years):
             resp_text = ""
             status_code = 0
-            bases_to_try = candidate_bases if idx == 0 else [active_base]
+            bases_to_try = candidate_bases if not all_rows else [active_base]
             for b_url in bases_to_try:
                 url = f"{b_url}/zs_{ths_code}/01/{yr}.js"
                 resp = sess.get(url, headers=headers, timeout=15.0)
@@ -484,7 +484,11 @@ def fetch_from_ths_public(
             yr_rows = parse_ths_jsonp_rows(resp_text)
             if not yr_rows and not all_rows and idx >= 1:
                 raise RuntimeError(f"同花顺公开行情 {yr}.js 解析为空 (zs_{ths_code})")
-            all_rows.extend(yr_rows)
+            if yr_rows:
+                all_rows.extend(yr_rows)
+                fetched_years += 1
+                if year_limit is not None and fetched_years >= year_limit:
+                    break
             if idx + 1 < len(years):
                 time.sleep(0.12)
     finally:

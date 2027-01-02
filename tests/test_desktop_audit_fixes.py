@@ -882,6 +882,40 @@ class FullCodebaseAuditRegressionTests(unittest.TestCase):
         self.assertEqual(seen_max, [8])
         self.assertIsNone(res)  # Must NEVER impersonate overnight ON rate as 7D OMO
 
+    def test_ths_public_new_year_404_falls_back_to_prior_year(self):
+        from ia_desktop.sources import cn_index_fallback as cif
+
+        seen_urls: list[str] = []
+
+        class _FakeResp:
+            def __init__(self, code: int, text: str) -> None:
+                self.status_code = code
+                self.text = text
+
+        class _FakeSess:
+            def get(self, url: str, **_kwargs):
+                seen_urls.append(url)
+                if "/2027.js" in url:
+                    return _FakeResp(404, "")
+                if "/2026.js" in url:
+                    return _FakeResp(
+                        200,
+                        'quotebridge_v4_line_zs_1A0001_01_2026({"data":"20261231,3600.0,3620.0,3590.0,3610.97,500000000,604120000000.0,"})',
+                    )
+                return _FakeResp(404, "")
+
+            def close(self) -> None:
+                pass
+
+        with mock.patch.object(cif, "_direct_requests_session", return_value=_FakeSess()), mock.patch.object(
+            cif, "_resolve_date_window", return_value=("20170102", "20270102")
+        ), mock.patch.object(cif, "_build_ths_cookie_header", return_value=""):
+            res = cif.test_ths_public()
+        self.assertTrue(res["ok"], res)
+        self.assertIn("3610.97", res["message"])
+        self.assertTrue(any("/2026.js" in u for u in seen_urls))
+        self.assertFalse(any("/2025.js" in u for u in seen_urls))
+
 
 if __name__ == "__main__":
     unittest.main()
