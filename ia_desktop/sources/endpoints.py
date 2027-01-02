@@ -396,12 +396,12 @@ ENDPOINT_CATALOG: tuple[EndpointSpec, ...] = (
     EndpointSpec(
         id="EP_BBK_BUND_2Y",
         group="欧洲央行 / 德央行 / Eurostat",
-        name="德国央行 2Y 德债收益率 (BBK WU3141)",
+        name="德国央行 2Y 德债收益率 (BBK WU3141 / R0102)",
         kind="url",
         default_value="https://api.bundesbank.de/timeseries/rest/data/BBK01/WU3141?format=csv",
         upstream_target="https://api.bundesbank.de/timeseries/rest/data/BBK01/WU3141?format=csv",
         used_by="ea_market_collector.py",
-        note="国内直连偶发 RemoteDisconnected，可配置代理或替换为镜像/自定义地址",
+        note="运行时自动桥接至德国央行 SDMX 2.1 官方 1-2 年公债收益率 (BBSIS S13.B.A.R0102)",
     ),
     EndpointSpec(
         id="EUROSTAT_BASE_URL",
@@ -425,6 +425,16 @@ ENDPOINT_CATALOG: tuple[EndpointSpec, ...] = (
         used_by="central_banks.py / japan_rate_collector.py / jp_market_collector.py",
         note="JGB 2Y/5Y/10Y/30Y 每日官方国债曲线",
         test_source_id="boj_estat",
+    ),
+    EndpointSpec(
+        id="EP_STAT_JP_TOKYO_CPI_CSV",
+        group="日本央行 / 财务省",
+        name="日本总务省 东京都区部 CPI 2025基准官方 CSV",
+        kind="url",
+        default_value="https://www.stat.go.jp/data/cpi/2025/csv/tmi2025aa.csv",
+        upstream_target="https://www.stat.go.jp/data/cpi/2025/csv/tmi2025aa.csv",
+        used_by="jp_market_collector.py / central_banks.py",
+        note="总务省统计局公开 CSV（含生鲜食品综合 0001），用于计算 JP_CPI_TOKYO_YOY 官方同比",
     ),
     EndpointSpec(
         id="BOJ_ENDPOINT",

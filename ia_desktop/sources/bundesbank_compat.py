@@ -35,13 +35,14 @@ _LEGACY_BBK_URL_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Official 1-to-1 Bundesbank BBK01 -> BBSIS SDMX 2.1 series keys:
-# - WU3146: ungewogene Umlaufsrenditen / Börsennotierte Bundeswertpapiere / RLZ über 9 bis 10 Jahren / Tageswerte
-# - WU3141: Umlaufsrenditen / Börsennotierte Bundeswertpapiere / RLZ über 3 bis 5 Jahren / Tageswerte
-#   (upstream explicitly probes WU3141 as a candidate key and rejects it via _bbk_meta_ok(1, 2))
+# Official Bundesbank BBK01 -> BBSIS SDMX 2.1 series keys:
+# - WU3146: ungewogene Umlaufsrenditen / Börsennotierte Bundeswertpapiere / RLZ von über 9 bis 10 Jahren / Tageswerte
+# - WU3141 (BUND_2Y): Umlaufsrenditen / Anleihen der öffentlichen Hand / RLZ von über 1 bis 2 Jahren / Tageswerte
+#   (S1311.B.A604 UMR.RD starts at 3-5Y R0305; S13.B.A.R0102 is Bundesbank's official 1-2Y public-sector bond
+#   yield whose authentic unmodified BBK_TITLE satisfies upstream _bbk_meta_ok(1, 2))
 BBK01_TO_SDMX_SERIES: dict[str, tuple[str, str]] = {
     "WU3146": ("BBSIS", "D.I.UMU.RD.EUR.S1311.B.A604.R0910.R.A.A._Z._Z.A"),
-    "WU3141": ("BBSIS", "D.I.UMR.RD.EUR.S1311.B.A604.R0305.R.A.A._Z._Z.A"),
+    "WU3141": ("BBSIS", "D.I.UMR.RD.EUR.S13.B.A.R0102.R.A.A._Z._Z.A"),
 }
 
 _LOCK = threading.RLock()

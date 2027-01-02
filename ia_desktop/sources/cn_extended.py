@@ -415,7 +415,7 @@ def fetch_pboc_omo_operations(
     target_urls = [f"{DEFAULT_PBOC_ORIGIN}{lk}" for lk in links[: max(1, int(max_articles))]]
     ops: list[dict[str, Any]] = []
     if text_fetcher is None and len(target_urls) > 1:
-        with ThreadPoolExecutor(max_workers=min(3, len(target_urls))) as pool:
+        with ThreadPoolExecutor(max_workers=min(4, len(target_urls))) as pool:
             futs = [pool.submit(get_txt, u) for u in target_urls]
             for fut in futs:
                 try:

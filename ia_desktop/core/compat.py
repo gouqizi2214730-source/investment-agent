@@ -1058,8 +1058,60 @@ def _apply_research_provenance_compat(rp_mod: Any) -> None:
             pass
 
 
+def _apply_jp_market_collector_compat(main_mod: Any) -> None:
+    """Wrap ``jp_market_collector.save_daily`` to enrich ``JP_CPI_TOKYO_YOY`` from official ``stat.go.jp`` CSV."""
+    orig_save = getattr(main_mod, "save_daily", None)
+    if not callable(orig_save) or getattr(orig_save, "_ia_jp_cpi_patched", False):
+        return
+
+    def _patched_save_daily(data_dir: Any, payload: Any) -> Any:
+        try:
+            from ia_desktop.sources.jp_cpi import enrich_jp_market_payload
+
+            if isinstance(payload, dict) and enrich_jp_market_payload(payload):
+                item = (payload.get("inflation") or {}).get("JP_CPI_TOKYO_YOY") or {}
+                prev_s = f", 前月 {item['prev_value']}%" if item.get("prev_value") is not None else ""
+                print(
+                    f"[jp_market_collector] ✅ [stat.go.jp] 已补齐东京都区部CPI同比 "
+                    f"JP_CPI_TOKYO_YOY={item.get('value')}% (观测期 {item.get('date')}{prev_s})",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(
+                f"[jp_market_collector] ℹ️ [stat.go.jp] 东京CPI官方CSV拉取失败({type(exc).__name__})，维持如实缺席",
+                flush=True,
+            )
+        return orig_save(data_dir, payload)
+
+    setattr(_patched_save_daily, "_ia_jp_cpi_patched", True)
+    try:
+        main_mod.save_daily = _patched_save_daily
+    except Exception:
+        pass
+
+
+def _apply_japan_rate_collector_compat(jrc_mod: Any) -> None:
+    """When ``jp_market_collector`` imports ``japan_rate_collector``, wire its ``save_daily`` Tokyo CPI enrichment."""
+    orig_http_get = getattr(jrc_mod, "_http_get", None)
+    if callable(orig_http_get) and not getattr(orig_http_get, "_ia_jp_main_hooked", False):
+        def _hooked_http_get(*args: Any, **kwargs: Any) -> Any:
+            main_mod = sys.modules.get("__main__")
+            if main_mod is not None and "jp_market_collector" in str(getattr(main_mod, "__file__", "")):
+                try:
+                    _apply_jp_market_collector_compat(main_mod)
+                except Exception:
+                    pass
+            return orig_http_get(*args, **kwargs)
+
+        setattr(_hooked_http_get, "_ia_jp_main_hooked", True)
+        try:
+            jrc_mod._http_get = _hooked_http_get
+        except Exception:
+            pass
+
+
 def patch_akshare_and_tushare_compat() -> None:
-    """Install lazy post-import hooks for ``akshare``, ``tushare``, ``openai``, ``yfinance``, and ``data_validator``."""
+    """Install lazy post-import hooks for ``akshare``, ``tushare``, ``openai``, ``yfinance``, ``data_validator``, and JP/RG compat."""
     hooks = {
         "akshare": apply_akshare_compat,
         "tushare": apply_tushare_compat,
@@ -1068,6 +1120,7 @@ def patch_akshare_and_tushare_compat() -> None:
         "yfinance": apply_yfinance_compat,
         "data_validator": _apply_data_validator_compat,
         "research_provenance": _apply_research_provenance_compat,
+        "japan_rate_collector": _apply_japan_rate_collector_compat,
     }
     for mod_name, hook in hooks.items():
         if mod_name in sys.modules:

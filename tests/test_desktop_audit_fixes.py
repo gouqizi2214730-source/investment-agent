@@ -774,6 +774,114 @@ class FullCodebaseAuditRegressionTests(unittest.TestCase):
         self.assertEqual(vals, [1.0, 2.5, 3.0])
         self.assertEqual(lbls, ["d1", "d3", "d5"])
 
+    def test_bund_2y_maps_to_official_bundesbank_r0102_and_passes_upstream_meta_check(self):
+        from ia_desktop.sources import bundesbank_compat as bbk
+
+        self.assertEqual(
+            bbk.BBK01_TO_SDMX_SERIES["WU3141"],
+            ("BBSIS", "D.I.UMR.RD.EUR.S13.B.A.R0102.R.A.A._Z._Z.A"),
+        )
+        sdmx_r0102 = (
+            "DATAFLOW;TIME_PERIOD;OBS_VALUE;BBK_ID;BBK_UNIT;BBK_TITLE\n"
+            "BBK:BBSIS(1.0);2026-12-28;3.10;BBSIS.D.I.UMR.RD.EUR.S13.B.A.R0102.R.A.A._Z._Z.A;Prozent;"
+            "Umlaufsrenditen inländischer Inhaberschuldverschreibungen / Anleihen der öffentlichen Hand / RLZ von über 1 bis 2 Jahren / Tageswerte\n"
+            "BBK:BBSIS(1.0);2026-12-29;3.14;BBSIS.D.I.UMR.RD.EUR.S13.B.A.R0102.R.A.A._Z._Z.A;Prozent;"
+            "Umlaufsrenditen inländischer Inhaberschuldverschreibungen / Anleihen der öffentlichen Hand / RLZ von über 1 bis 2 Jahren / Tageswerte\n"
+        )
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        import ea_market_collector as eamc
+        import fact_engine as fe
+
+        bbk.reset_bundesbank_compat_cache()
+        csv_raw = bbk.open_legacy_bundesbank_url(
+            "https://api.bundesbank.de/timeseries/rest/data/BBK01/WU3141?format=csv",
+            fetcher=lambda _u: sdmx_r0102,
+        ).read()
+        meta_raw = bbk.open_legacy_bundesbank_url(
+            "https://api.bundesbank.de/timeseries/rest/data/BBK01/WU3141?format=json",
+            fetcher=lambda _u: sdmx_r0102,
+        ).read()
+        self.assertTrue(eamc._bbk_meta_ok(meta_raw.decode("utf-8"), 1, 2))
+        ea_payload, _ = eamc.build_payload(
+            ecb_dfr_raw=b"TIME_PERIOD,OBS_VALUE\n2026-12-23,2.75\n",
+            ecb_mro_raw=b"TIME_PERIOD,OBS_VALUE\n2026-12-23,2.90\n",
+            ecb_hicp_raw=b"TIME_PERIOD,OBS_VALUE\n2026-12,3.7\n",
+            bbk10_raw=b"TIME_PERIOD,OBS_VALUE\n2026-12-30,3.30\n",
+            bbk2_raw=csv_raw,
+            bbk10_meta_raw=b'{"title": "RLZ von ueber 9 bis 10 Jahren"}',
+            bbk2_meta_raw=meta_raw,
+        )
+        self.assertIn("BUND_2Y", ea_payload["bund"])
+        self.assertAlmostEqual(ea_payload["bund"]["BUND_2Y"]["value"], 3.14, places=2)
+        self.assertEqual(ea_payload["sources_status"]["BBK_WU3141"]["status"], "EXACT")
+        facts, _ = fe.normalize_ea(ea_payload, "2027-01-02T09:00:00+08:00", "ea_20270102.json")
+        by_id = {f["metric_id"]: f for f in facts}
+        self.assertEqual(by_id["BUND_2Y"]["quality_status"], "PASS")
+
+    def test_stat_jp_tokyo_cpi_csv_parser_and_jp_payload_enrichment(self):
+        from ia_desktop.sources import jp_cpi
+
+        sample_csv = (
+            "類・品目,総合,食料\n"
+            "Group/Item,All items,Food\n"
+            "類・品目符号(Group/Item code),0001,0002\n"
+            "含類総連番(Serial number),001,002\n"
+            "ウエイト(Weight),312191413,83735050\n"
+            "ウエイト１万分比(Weight per 10000),10000,2682\n"
+            "202511,101.000,100.000\n"
+            "202512,100.820,100.000\n"
+            "202611,103.845,104.901\n"
+            "202612,103.924,104.892\n"
+        ).encode("cp932")
+        pts = jp_cpi.parse_stat_jp_tokyo_cpi_yoy(sample_csv)
+        self.assertEqual(pts, [("2026-11-01", 2.8), ("2026-12-01", 3.1)])
+
+        payload = {
+            "date": "20270102",
+            "fetched_at": "2027-01-02T04:00:00Z",
+            "sources_status": {"JP_CPI_TOKYO": {"status": "MISSING", "retrieved_at": None}},
+            "observations": {},
+            "sources": {"JP_CPI_TOKYO": {"url": None, "note": "诚实缺席"}},
+            "alerts": ["JP_CPI_TOKYO_YOY诚实缺席:东京CPI口径唯stat.go.jp发布", "other_alert"],
+        }
+        changed = jp_cpi.enrich_jp_market_payload(
+            payload,
+            bytes_fetcher=lambda _u: sample_csv,
+        )
+        self.assertTrue(changed)
+        self.assertEqual(payload["inflation"]["JP_CPI_TOKYO_YOY"]["value"], 3.1)
+        self.assertEqual(payload["inflation"]["JP_CPI_TOKYO_YOY"]["prev_value"], 2.8)
+        self.assertEqual(payload["inflation"]["JP_CPI_TOKYO_YOY"]["date"], "2026-12-01")
+        self.assertEqual(payload["observations"]["JP_CPI_TOKYO_YOY"], "2026-12-01")
+        self.assertEqual(payload["sources_status"]["JP_CPI_TOKYO"]["status"], "EXACT")
+        self.assertEqual(payload["alerts"], ["other_alert"])
+
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        import fact_engine as fe
+
+        jp_facts, _ = fe.normalize_jp(payload, "2027-01-02T09:00:00+08:00", "jp_20270102.json")
+        by_id = {f["metric_id"]: f for f in jp_facts}
+        self.assertIn("JP_CPI_TOKYO_YOY", by_id)
+        self.assertIn(by_id["JP_CPI_TOKYO_YOY"]["quality_status"], ("PASS", "WARN"))
+
+    def test_pboc_omo_loader_scans_eight_notices_and_preserves_tenor_discipline(self):
+        from ia_desktop.sources import cn_macro
+
+        seen_max: list[int] = []
+
+        def _fake_fetch(*, max_articles: int = 3):
+            seen_max.append(max_articles)
+            return [{"date": "2026-12-31", "tenor": "ON", "rate": 1.25, "amount_yi": 9935.0, "canonical_7d_line": None}]
+
+        with mock.patch.object(cn_macro.cnext, "fetch_pboc_omo_operations", side_effect=_fake_fetch), mock.patch.object(
+            cn_macro.cndc, "_safe_print"
+        ):
+            res = cn_macro._pboc_omo_rows_loader()
+        self.assertEqual(seen_max, [8])
+        self.assertIsNone(res)  # Must NEVER impersonate overnight ON rate as 7D OMO
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -348,7 +348,7 @@ def _pboc_omo_rows_loader() -> list[str] | None:
     """Replacement for upstream ``_omo_rows_default`` reading official PBOC OMO notices."""
     global _OMO_OPS_CACHE
     try:
-        ops = cnext.fetch_pboc_omo_operations(max_articles=3)
+        ops = cnext.fetch_pboc_omo_operations(max_articles=8)
         _OMO_OPS_CACHE = ops
     except Exception as exc:
         cndc._safe_print(f"  [pboc-omo] 央行公开市场公告拉取异常 ({type(exc).__name__})，CN_OMO_7D 如实缺席")
@@ -362,8 +362,8 @@ def _pboc_omo_rows_loader() -> list[str] | None:
         last_on = on_ops[-1]
         amt_s = f", 投放{last_on['amount_yi']}亿元" if last_on.get("amount_yi") is not None else ""
         cndc._safe_print(
-            f"  ℹ️ [pboc-omo] 已直连人民银行公开市场公告: 近期常备操作为隔夜逆回购 {last_on['rate']}%"
-            f" ({last_on['date']}{amt_s})；近10日无7天期操作，CN_OMO_7D 严守期限身份如实留空（隔夜利率已同步至A股扩展面板）"
+            f"  ℹ️ [pboc-omo] 已核查近8篇人行公告: 央行日常操作已切换为隔夜逆回购 {last_on['rate']}%"
+            f" ({last_on['date']}{amt_s})，近10日无7天期操作；CN_OMO_7D 严守期限口径如实留空（隔夜利率已同步至A股扩展面板）"
         )
     else:
         cndc._safe_print("  ℹ️ [pboc-omo] 近期人民银行公开市场公告无7天期逆回购记录，CN_OMO_7D 如实缺席")

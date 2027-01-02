@@ -238,6 +238,24 @@ def fetch_boj_all(timeout: float = 14.0) -> dict[str, Any]:
     metrics.update(batch_m)
     errors.extend(batch_err)
 
+    # (C) 日本总务省统计局 2025基准东京都区部 CPI 同比 (stat.go.jp 官方公开 CSV)
+    try:
+        from ia_desktop.sources.jp_cpi import fetch_tokyo_cpi_yoy
+
+        tokyo_pts, _ = fetch_tokyo_cpi_yoy(timeout=min(timeout, 10.0))
+        if tokyo_pts:
+            metrics["BOJ_TOKYO_CPI_YOY"] = make_metric_entry(
+                "BOJ_TOKYO_CPI_YOY",
+                "JP",
+                "日本总务省统计局 (stat.go.jp)",
+                "日本经济增长与通胀",
+                "日本东京都区部 CPI 同比通胀率 (含生鲜食品综合)",
+                "%",
+                tokyo_pts,
+            )
+    except Exception:
+        pass
+
     ms = int((time.perf_counter() - t0) * 1000)
     return {"id": "boj", "name": "BOJ 日本央行", "ok": len(metrics) > 0, "latency_ms": ms, "metrics": metrics, "errors": errors}
 
